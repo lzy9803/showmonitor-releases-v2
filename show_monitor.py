@@ -1,0 +1,11977 @@
+#!/usr/bin/env python3
+"""
+Show Monitor - live online/offline monitoring for show-network devices.
+
+Runs on the show laptop, checks every device by ping or TCP port, and serves a
+dashboard in the browser (also viewable from phones on the same network).
+
+Pure Python standard library - no pip installs needed. Python 3.8+.
+
+    python show_monitor.py                  # start, open browser
+    python show_monitor.py --port 9000      # different port
+    python show_monitor.py --local-only     # only this laptop can open the dashboard
+    python show_monitor.py --allow-remote-edit   # let phones/other PCs edit devices too
+"""
+
+import argparse
+import base64
+import csv
+import ctypes
+import hashlib
+import io
+import ipaddress
+import json
+import math
+import os
+import platform
+import re
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import uuid
+import webbrowser
+import ssl
+import urllib.error
+import urllib.request
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
+from html import escape as html_escape
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qsl
+
+APP_NAME = "Show Monitor"
+APP_VERSION = "2.0.0"
+
+IS_WINDOWS = platform.system() == "Windows"
+IS_MAC = platform.system() == "Darwin"
+FROZEN = getattr(sys, "frozen", False)  # True when built as .exe with PyInstaller
+
+# Where user data lives (next to the script / exe) and where bundled files live
+BASE_DIR = os.path.dirname(sys.executable if FROZEN else os.path.abspath(__file__))
+RES_DIR = getattr(sys, "_MEIPASS", BASE_DIR)
+CONFIG_PATH = os.path.join(BASE_DIR, "devices.json")
+LOG_DIR = os.path.join(BASE_DIR, "logs")
+DASHBOARD_FILE = "dashboard.html"  # optional override; the dashboard is built into this file
+
+# The dashboard page, built in (gzip + base64) so the program works as a single file.
+DASHBOARD_B64 = (
+    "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"
+    "3aw7Ig0j8rTr5FzyFFfCJY8LLnKdvCedK18Y97hOjR+dls16z7kOI7ewTt6FjDxrnU9YJ+s45gflHcI6hc18WXEfC6kvH/7ZjSTy"
+    "DevkfMi0fTiCdbLeYn4cwTmqU3GfSgohP2zsOZUsSeTq1Knxi+KsiMHNqVPjEaXFxLWpk/WA0iJwZOpkfJ38bFnnpU6NnxOyZhqf"
+    "pWRRIhcnvyJ3aX9F3ktJrcjZydfa2fQHnPUq6mTdnTYL67vUqXNzStah6rPUyTs5bRaJt1Knzrcp0G3ipNQpNmq9mth/yQ0qclTq"
+    "VN2ZfA8VL6VkWiPHprA9hLuG4zPjy6xdtDjSLHJW3i/qi6dNJj6ILQ5ro0fHlTaDmO5qxz6YqBq7V+5nPDXjFirOueajjO/tfrGs"
+    "cLXJ2o+K2sx/UG3d9NtCdWeNqeq9yKk0iT1Yy/89k0tIZB7x82ps2rNqSdzfbRT020f6yi/1nt1b6vReCSo19zdRpa8WeWjjW+3E"
+    "flqEK12YcYWiGjYd0rLkmMY7rxARGNbsmowOCy8L059rCUsuISoSPFDVzAUJ3UKwRKJ0zMpvXhqBWOQd+UWQwCPjSa9nI55aZ2HD"
+    "xfDKO1cWHwjtPjgvYUAVqZ6GIRP9UnNAdUdbc6kuLxMZ860kxkTECY66RPq3Gyoryi7fMNs8OcBYVuCmDqbyQ1YyjsT/+q+QaC1O"
+    "yERC//SCBXtOFJz7PF/wH//rP0xqtUCXtwr3S0aCXnOdRnSfvwIkS+c0KpVQ7xDW8IZWaDr+iFhvmvl5yQPvnVCQzNn58O8X48ns"
+    "l3m5uLx6f33zqwujoRaYxyD4/vJUg3l/JGvSw8fzefemuXtPh6cJYck3/WYmHu/6YFw+4Uct7BMZ8F/B2UrK2XbqMnaQ30nT6TzI"
+    "rxvZ8Oits9QVw40N0o/AcskDP6R3pOqg4Dj+qcWObA5B9p9oNpP8nZA0jsV4w+EPAhy/mH4PT6QnnJwzuAwe/q279evO1ldHG9tw"
+    "rNxqmHd/2/p964/8GF7AzhB+d8e0G1yGcwE5XGY8nWyBcnm4G+gCZBhX9C7Utfv3tkAcgoUlR8ceaW6HPQY5YRgUiQRyCdCpOu3X"
+    "GZIK0Kn8doBQM9qlGm3oae7dGTBXPgZbYDFRdIHAE21A06bTmqeBUB6i9tOZ2vfT6UXEyVbkY6B4wggaD4k8QoEp5ysxYAVTUlvd"
+    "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"
+)
+
+# Where new versions come from: GitHub "owner/repo" and / or web addresses (a folder holding latest.json + show_monitor.py),
+# comma-separated, tried in order. Filled in by make_release.py from release.json. Empty (the working copy) = never updates itself.
+UPDATE_REPO = "lzy9803/showmonitor-releases-v2"
+UPDATE_API = os.environ.get("SHOWMON_UPDATE_API", "https://api.github.com")
+BACKUP_DIR = os.path.join(BASE_DIR, "backup")
+PORT_BUSY_EXIT = 3        # exit code for "port already in use" (an update is not rolled back for that)
+UPDATE_STATUS = {"at": None, "text": ""}
+# The Show Monitor Agents, signed, built in by make_release.py so agents can update themselves from here.
+AGENT_BUNDLE = (
+    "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"
+    "qyBN5k+jOaRuDv/5fwDOGlA4xJAAAA=="
+)
+SIGNING_KEY_PATH = os.path.join(os.path.expanduser("~"), ".showmonitor", "agent_signing_key.json")
+
+HISTORY_LEN = 60          # checks kept per device for the sparkline / loss %
+MAX_SCAN_HOSTS = 1024     # biggest range the network scan accepts (a /22)
+MAX_BULK = 500            # most devices accepted in one "Add multiple"
+MAX_EVENTS = 2000         # events kept in memory
+DEFAULT_SETTINGS = {
+    "interval": 2.0,       # seconds between check rounds
+    "timeout_ms": 1000,    # per-check timeout
+    "fail_threshold": 3,   # consecutive failures before a device is marked OFFLINE
+    "warn_latency_ms": 50, # latency above this shows as "slow"
+    "watch_new": True,     # auto-detect: scan + identify the network in the background
+    "watch_minutes": 5,    # how often
+    "problems_first": False,  # keep your order (False) or float problems to the top (True)
+    "hot_c": 85,           # PC stats: warn when a CPU / GPU is this hot (deg C)
+    "busy_pct": 95,        # PC stats: warn when the CPU stays this busy for 30 s
+}
+POWER_METHODS = ("none", "pjlink", "wol", "command", "http")
+POWER_GRACE = {"pjlink": 90, "wol": 240, "command": 90, "http": 90, "none": 60}  # seconds to start up
+GROUP_COLORS = ["#4C8DFF", "#A78BFA", "#2DD4BF", "#FB923C", "#FACC15", "#38BDF8",
+                "#A3E635", "#818CF8", "#22D3EE", "#FDBA74", "#94A3B8"]
+CHECK_TYPES = ("ping", "tcp", "pjlink", "command", "http")
+SIGNAL_CHECKS = ("pjlink", "command", "http")
+SIGNAL_MIN_GAP = 1.5       # min seconds between sessions to the same device (protects control ports at fast intervals)
+SIGNAL_THRESHOLD = 2       # consecutive "no signal" reads before alarming (input switching blips)
+
+
+# --------------------------------------------------------------------------- #
+#  Checks
+# --------------------------------------------------------------------------- #
+
+_TIME_RE = re.compile(r"([=<])\s*([\d.,]+)\s*ms", re.IGNORECASE)
+
+
+_TTL_RE = re.compile(r"ttl[=:]\s*(\d+)", re.IGNORECASE)
+
+
+def ping_once(host, timeout_ms, want_ttl=False):
+    """Ping a host once. Returns latency in ms, or None if no reply.
+    With want_ttl=True returns (latency, ttl) - TTL hints at the OS (128 Windows, 64 phones/Mac/Linux)."""
+    if IS_WINDOWS:
+        cmd = ["ping", "-n", "1", "-w", str(int(timeout_ms)), host]
+    elif IS_MAC:
+        cmd = ["ping", "-c", "1", "-W", str(int(timeout_ms)), host]
+    else:
+        cmd = ["ping", "-c", "1", "-W", str(max(1, int(round(timeout_ms / 1000.0)))), host]
+
+    kwargs = {}
+    if IS_WINDOWS:
+        kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW - no console flashing
+
+    started = time.perf_counter()
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            timeout=timeout_ms / 1000.0 + 3,
+            **kwargs
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return (None, None) if want_ttl else None
+    elapsed = (time.perf_counter() - started) * 1000.0
+    out = proc.stdout or ""
+
+    # Windows returns exit code 0 even for "Destination host unreachable",
+    # so the reliable success marker is "TTL=" (present in every language).
+    if IS_WINDOWS:
+        ok = "TTL=" in out.upper()
+    else:
+        ok = proc.returncode == 0
+    if not ok:
+        return (None, None) if want_ttl else None
+
+    value = elapsed
+    match = _TIME_RE.search(out)  # "time=12ms", "time<1ms", "时间<1ms", "time=0.42 ms"
+    if match:
+        try:
+            value = float(match.group(2).replace(",", "."))
+            if match.group(1) == "<":
+                value = min(value, 1.0) * 0.5
+        except ValueError:
+            value = elapsed
+    if want_ttl:
+        ttl_m = _TTL_RE.search(out)
+        return value, (int(ttl_m.group(1)) if ttl_m else None)
+    return value
+
+
+def tcp_once(host, port, timeout_ms):
+    """Open a TCP connection. Returns connect time in ms, or None on failure."""
+    started = time.perf_counter()
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout_ms / 1000.0):
+            return (time.perf_counter() - started) * 1000.0
+    except (OSError, ValueError):
+        return None
+
+
+# --------------------------------------------------------------------------- #
+#  Signal checks: PJLink (projectors/displays), control commands, web APIs
+# --------------------------------------------------------------------------- #
+
+PJLINK_PORT = 4352
+PJLINK_INPUT_TYPES = {"1": "RGB", "2": "Video", "3": "Digital", "4": "Storage", "5": "Network", "6": "Internal"}
+PJLINK_POWER = {"0": "Standby", "1": "On", "2": "Cooling down", "3": "Warming up"}
+PJLINK_ERRORS = ["Fan", "Lamp", "Temperature", "Cover open", "Filter", "Other"]
+
+
+class PJLinkAuthError(Exception):
+    pass
+
+
+class _LineSock(object):
+    """Read CR- or LF-terminated lines from a socket."""
+
+    def __init__(self, sock):
+        self.sock, self.buf = sock, b""
+
+    def readline(self):
+        while True:
+            cut = [i for i in (self.buf.find(b"\r"), self.buf.find(b"\n")) if i >= 0]
+            if cut:
+                idx = min(cut)
+                line, self.buf = self.buf[:idx], self.buf[idx + 1:]
+                line = line.decode("utf-8", "replace").strip()
+                if line:
+                    return line
+                continue
+            chunk = self.sock.recv(1024)
+            if not chunk:
+                line, self.buf = self.buf.decode("utf-8", "replace").strip(), b""
+                if line:
+                    return line
+                raise ConnectionError("connection closed")
+            self.buf += chunk
+            if len(self.buf) > 8192:
+                raise ConnectionError("reply too long")
+
+
+def pjlink_check(host, port, password, timeout_ms, cache):
+    """One PJLink session (class 1 + 2). Reachable -> latency; signal from IRES (class 2)."""
+    timeout = timeout_ms / 1000.0
+    started = time.perf_counter()
+    try:
+        sock = socket.create_connection((host, int(port or PJLINK_PORT)), timeout=timeout)
+    except (OSError, ValueError):
+        return {"latency": None}
+    latency = (time.perf_counter() - started) * 1000.0
+    raw, info = [], {}
+    sock.settimeout(max(timeout, 2.5))  # projectors can be slow to answer
+    ls = _LineSock(sock)
+    state = {"prefix": ""}
+
+    def ask(cmd):
+        sock.sendall((state["prefix"] + cmd + "\r").encode("ascii", "replace"))
+        state["prefix"] = ""
+        reply = ls.readline()
+        raw.append("%s  ->  %s" % (cmd, reply))
+        if reply.upper().startswith("PJLINK ERRA"):
+            raise PJLinkAuthError()
+        if "=" in reply:
+            value = reply.split("=", 1)[1].strip()
+            return None if value.upper().startswith("ERR") else value
+        return None
+
+    try:
+        greet = ls.readline()
+        raw.append("greeting  ->  " + greet)
+        parts = greet.split()
+        if not parts or parts[0].upper() != "PJLINK":
+            return {"latency": latency, "signal_ok": None, "signal_text": "Not PJLink",
+                    "info": {"error": "This port answered, but it isn't PJLink."}, "raw": raw}
+        if parts[1:2] == ["ERRA"]:
+            raise PJLinkAuthError()
+        if parts[1:2] == ["1"]:
+            if not password:
+                return {"latency": latency, "signal_ok": None, "signal_text": "Password needed",
+                        "info": {"error": "PJLink password needed - add it in the device settings."}, "raw": raw}
+            state["prefix"] = hashlib.md5(((parts[2] if len(parts) > 2 else "") + password).encode("utf-8")).hexdigest()
+        if "class" not in cache:
+            cache["class"] = ask("%1CLSS ?") or "1"
+            cache["name"] = ask("%1NAME ?") or ""
+            cache["maker"] = ask("%1INF1 ?") or ""
+            cache["model"] = ask("%1INF2 ?") or ""
+        cls2 = cache["class"].strip().startswith("2")
+        info.update({"class": cache["class"], "maker": cache.get("maker", ""), "model": cache.get("model", ""),
+                     "pj_name": cache.get("name", "")})
+        power = ask("%1POWR ?")
+        info["power"] = PJLINK_POWER.get(power or "", "Unknown")
+        resolution = None
+        if power == "1":
+            code = ask("%2INPT ?" if cls2 else "%1INPT ?")
+            if code:
+                info["input"] = code
+                info["input_type"] = PJLINK_INPUT_TYPES.get(code[:1], "Input")
+                names = cache.setdefault("input_names", {})
+                if cls2 and code not in names:
+                    names[code] = ask("%2INNM ?" + code) or ""
+                info["input_name"] = names.get(code, "")
+                info["input_label"] = info["input_name"] or "%s %s" % (info["input_type"], code[1:])
+            if cls2:
+                resolution = ask("%2IRES ?")
+                info["resolution"] = resolution or ""
+            mute = ask("%1AVMT ?") or ""
+            info["video_muted"] = mute in ("11", "31")
+            info["audio_muted"] = mute in ("21", "31")
+        errs = ask("%1ERST ?") or ""
+        info["errors"] = []
+        for i, ch in enumerate(errs[:6]):
+            if ch in "12":
+                info["errors"].append("%s %s" % (PJLINK_ERRORS[i], "warning" if ch == "1" else "error"))
+        if time.time() - cache.get("lamp_at", 0) > 60:
+            lamp = ask("%1LAMP ?") or ""
+            cache["lamp_at"] = time.time()
+            try:
+                cache["lamp_hours"] = int(lamp.split()[0])
+            except (ValueError, IndexError):
+                cache["lamp_hours"] = None
+        info["lamp_hours"] = cache.get("lamp_hours")
+        if time.time() - cache.get("inputs_at", 0) > 600:
+            listing = ask("%2INST ?" if cls2 else "%1INST ?") or ""
+            cache["inputs"] = [c for c in listing.upper().split() if re.fullmatch(r"[1-9][1-9A-Z]", c)][:24]
+            cache["inputs_at"] = time.time()
+            if cls2:
+                names = cache.setdefault("input_names", {})
+                for c in cache["inputs"]:
+                    if c not in names:
+                        names[c] = ask("%2INNM ?" + c) or ""
+        names = cache.get("input_names", {})
+        info["inputs"] = [{"code": c, "label": names.get(c) or "%s %s" % (PJLINK_INPUT_TYPES.get(c[:1], "Input"), c[1:])}
+                          for c in cache.get("inputs", [])]
+        if power != "1":
+            sig_ok, sig_text = None, info["power"]
+        elif cls2 and resolution is not None:
+            if resolution == "-":
+                sig_ok, sig_text = False, "No signal"
+            elif resolution == "*":
+                sig_ok, sig_text = True, "Signal (unknown format)"
+            else:
+                sig_ok, sig_text = True, resolution
+        elif cls2:
+            sig_ok, sig_text = None, "Signal unknown"
+        else:
+            sig_ok, sig_text = None, "Input only (PJLink class 1 can't report signal)"
+        return {"latency": latency, "signal_ok": sig_ok, "signal_text": sig_text, "info": info, "raw": raw}
+    except PJLinkAuthError:
+        cache.pop("class", None)
+        return {"latency": latency, "signal_ok": None, "signal_text": "Wrong password",
+                "info": {"error": "PJLink password was rejected."}, "raw": raw}
+    except (OSError, ConnectionError, ValueError, IndexError):
+        return {"latency": latency, "signal_ok": None, "signal_text": "No PJLink reply",
+                "info": {"error": "Connected, but the projector didn't answer PJLink commands."}, "raw": raw}
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+_ESC_RE = re.compile(r"\\(x[0-9a-fA-F]{2}|r|n|t|\\)")
+
+
+def decode_escapes(text):
+    """'GET STATUS\\r\\n' style escapes -> real characters (\\r \\n \\t \\xHH \\\\)."""
+    def sub(m):
+        t = m.group(1)
+        return {"r": "\r", "n": "\n", "t": "\t", "\\": "\\"}.get(t) or chr(int(t[1:], 16))
+    return _ESC_RE.sub(sub, text or "")
+
+
+def match_reply(expect, text):
+    """(ok, shown_text). 'expect' is plain text or a regular expression; a (group) is shown."""
+    if not expect:
+        lines = text.strip().splitlines()
+        return True, (lines[0][:120] if lines else "")
+    try:
+        m = re.search(expect, text, re.I | re.M)
+    except re.error:
+        found = expect.lower() in text.lower()
+        return found, (expect if found else "")
+    if not m:
+        return False, ""
+    shown = m.group(1) if m.groups() and m.group(1) is not None else m.group(0)
+    return True, shown.strip()[:120]
+
+
+def command_check(host, port, command, expect, timeout_ms):
+    """Send a control command over TCP and check the reply."""
+    started = time.perf_counter()
+    try:
+        sock = socket.create_connection((host, int(port)), timeout=timeout_ms / 1000.0)
+    except (OSError, ValueError, TypeError):
+        return {"latency": None}
+    latency = (time.perf_counter() - started) * 1000.0
+    data = b""
+    try:
+        payload = decode_escapes(command)
+        if payload:
+            sock.sendall(payload.encode("latin-1", "replace"))
+        sock.settimeout(0.25)
+        deadline = time.time() + max(1.5, timeout_ms / 1000.0)
+        while time.time() < deadline and len(data) < 65536:
+            try:
+                chunk = sock.recv(4096)
+            except socket.timeout:
+                if data and not expect:
+                    break
+                continue
+            if not chunk:
+                break
+            data += chunk
+            if expect and match_reply(expect, data.decode("utf-8", "replace"))[0]:
+                break
+    except OSError:
+        pass
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+    text = data.decode("utf-8", "replace")
+    ok, shown = match_reply(expect, text)
+    if not ok:
+        shown = "Reply didn't match" if data else "No reply"
+    return {"latency": latency, "signal_ok": ok, "signal_text": shown,
+            "info": {"reply": text.strip()[:300]}, "raw": [text[:2000] or "(no reply)"]}
+
+
+_HTTP_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),                       # show networks: never use a proxy
+    urllib.request.HTTPSHandler(context=ssl._create_unverified_context()))  # device certs are self-signed
+
+
+def http_check(host, port, path, expect, timeout_ms):
+    """Fetch a URL from the device's web API and check the reply."""
+    path = (path or "/").strip()
+    if path.lower().startswith(("http://", "https://")):
+        url = path
+    else:
+        url = "http://%s%s%s" % (host, (":%d" % int(port)) if port else "", path if path.startswith("/") else "/" + path)
+    started = time.perf_counter()
+    try:
+        resp = _HTTP_OPENER.open(urllib.request.Request(url, headers={"User-Agent": "ShowMonitor"}),
+                                 timeout=max(1.5, timeout_ms / 1000.0))
+        code, body = resp.getcode(), resp.read(262144)
+    except urllib.error.HTTPError as exc:
+        code = exc.code
+        try:
+            body = exc.read(65536)
+        except Exception:
+            body = b""
+    except (urllib.error.URLError, OSError, ValueError):
+        return {"latency": None}
+    latency = (time.perf_counter() - started) * 1000.0
+    text = body.decode("utf-8", "replace")
+    if expect:
+        ok, shown = match_reply(expect, text)
+        if not ok:
+            shown = "HTTP %d, reply didn't match" % code
+    else:
+        ok, shown = 200 <= code < 400, "HTTP %d" % code
+    return {"latency": latency, "signal_ok": ok, "signal_text": shown,
+            "info": {"reply": text.strip()[:300], "http": code}, "raw": ["%s -> HTTP %d" % (url, code), text[:2000]]}
+
+
+def pjlink_command(host, port, password, command, timeout_ms=3000):
+    """Send one PJLink command (e.g. '%1POWR 1'). Returns (ok, message)."""
+    try:
+        sock = socket.create_connection((host, int(port or PJLINK_PORT)), timeout=timeout_ms / 1000.0)
+    except (OSError, ValueError):
+        return False, "No answer on the PJLink port"
+    try:
+        sock.settimeout(max(3.0, timeout_ms / 1000.0))
+        ls = _LineSock(sock)
+        greet = ls.readline()
+        parts = greet.split()
+        if not parts or parts[0].upper() != "PJLINK":
+            return False, "That port isn't PJLink"
+        prefix = ""
+        if parts[1:2] == ["1"]:
+            if not password:
+                return False, "PJLink password needed"
+            prefix = hashlib.md5(((parts[2] if len(parts) > 2 else "") + password).encode("utf-8")).hexdigest()
+        sock.sendall((prefix + command + "\r").encode("ascii", "replace"))
+        reply = ls.readline()
+        if reply.upper().startswith("PJLINK ERRA"):
+            return False, "PJLink password was rejected"
+        value = reply.split("=", 1)[1].strip().upper() if "=" in reply else reply
+        meanings = {"OK": "OK", "ERR1": "command not supported", "ERR2": "bad parameter",
+                    "ERR3": "projector busy (warming up / cooling down) - try again in a moment", "ERR4": "projector reports a failure"}
+        return value == "OK", meanings.get(value, reply)
+    except (OSError, ConnectionError, IndexError) as exc:
+        return False, "PJLink error: %s" % exc
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+def wake_on_lan(mac):
+    """Send a Wake-on-LAN magic packet out of every network card (broadcast)."""
+    digits = re.sub(r"[^0-9A-Fa-f]", "", mac or "")
+    if len(digits) != 12:
+        return False, "Wake-on-LAN needs the device's MAC address (set it in the device settings)"
+    packet = b"\xff" * 6 + bytes.fromhex(digits) * 16
+    sent = 0
+    targets = []
+    for n in local_networks():
+        if n.get("kind") == "virtual":
+            continue
+        try:
+            targets.append((n["ip"], str(ipaddress.IPv4Network(n["cidr"]).broadcast_address)))
+        except ValueError:
+            pass
+    targets.append(("", "255.255.255.255"))
+    for src, bcast in targets:
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            s.bind((src, 0))
+            for port in (9, 7):
+                for dest in {bcast, "255.255.255.255"}:
+                    s.sendto(packet, (dest, port))
+                    sent += 1
+            s.close()
+        except OSError:
+            continue
+    if not sent:
+        return False, "Couldn't send the Wake-on-LAN packet"
+    return True, "Wake-on-LAN sent to %s (needs Wake-on-LAN enabled in its BIOS / network card)" % ":".join(
+        digits[i:i + 2] for i in range(0, 12, 2)).upper()
+
+
+SHUTDOWN_HELP = {
+    53: "can't reach that PC's file sharing (Windows error 53). On that PC: set the network to Private and turn on "
+        "File and printer sharing (or allow 'File and Printer Sharing' + 'Remote Shutdown' in its firewall).",
+    67: "the PC's network name wasn't found (error 67). Check the IP and that File and printer sharing is on.",
+    5: "access denied (error 5). Enter an admin username + password of THAT PC in its power settings. For a local "
+       "(non-domain) account, also run the LocalAccountTokenFilterPolicy command from the README on that PC once.",
+    1326: "wrong username or password for that PC (error 1326).",
+    1219: "Windows already has a connection to that PC with a different login (error 1219). Run 'net use * /delete' "
+          "on this laptop, then try again.",
+    1115: "that PC is already shutting down.",
+    1190: "a shutdown is already scheduled on that PC.",
+    1722: "the PC's remote-control service (RPC) isn't reachable (error 1722). Allow 'Remote Shutdown' in its firewall.",
+}
+
+
+def _win_error(text):
+    m = re.search(r"\((\d+)\)\s*\.?\s*$", text or "") or re.search(r"(?:error|错误)\s*(\d+)", text or "", re.I)
+    return int(m.group(1)) if m else None
+
+
+def linux_shutdown(host, username="", password=""):
+    """Show Monitor on a Raspberry Pi / Linux: shut a Windows PC down with Samba's 'net rpc shutdown'."""
+    import shutil
+    exe = shutil.which("net")
+    if not exe:
+        return False, "Remote shutdown from Linux needs Samba tools: sudo apt install samba-common-bin"
+    if not username:
+        return False, "From a Raspberry Pi / Linux, remote shutdown needs the Windows admin user and password of that PC (device settings)"
+    if tcp_once(host, 445, 1500) is None:
+        return False, ("port 445 on %s is closed, so Windows remote shutdown can't get in. %s"
+                       % (host, SHUTDOWN_HELP[53].split("). ", 1)[-1]))
+    user, domain = username, None
+    if "\\" in username:
+        domain, user = username.split("\\", 1)
+    cmd = [exe, "rpc", "shutdown", "-I", host, "-U", user, "-f", "-t", "0", "-C", "Show Monitor"]
+    if domain:
+        cmd += ["-W", domain]
+    env = dict(os.environ, PASSWD=password or "")   # password via the environment, not the process list
+    try:
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
+                              timeout=25, env=env, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, "Shutdown failed: %s" % exc
+    out = (proc.stdout or "").strip()
+    if proc.returncode == 0 and "fail" not in out.lower():
+        return True, "Shutdown sent"
+    if "LOGON_FAILURE" in out:
+        return False, "login to %s failed: wrong Windows username or password" % host
+    if "ACCESS_DENIED" in out:
+        return False, SHUTDOWN_HELP.get(5) or "access denied - needs an admin account of that PC"
+    return False, (out.splitlines()[-1] if out else "Shutdown refused")[:200] + " - needs an admin account of that PC and remote shutdown allowed"
+
+
+def windows_shutdown(host, username="", password=""):
+    """Remote shutdown of a Windows PC. Checks the way in first (port 445), optionally logs in with an
+    admin account of that PC, and explains failures in plain words."""
+    if not IS_WINDOWS:
+        return linux_shutdown(host, username, password)
+    if tcp_once(host, 445, 1500) is None:
+        return False, ("port 445 on %s is closed, so Windows remote shutdown can't get in. %s"
+                       % (host, SHUTDOWN_HELP[53].split("). ", 1)[-1]))
+    unc = "\\\\" + host
+    flags = {"stdout": subprocess.PIPE, "stderr": subprocess.STDOUT, "text": True, "errors": "replace",
+             "timeout": 20, "creationflags": 0x08000000}
+    logged_in = False
+    try:
+        if username:
+            user = username if ("\\" in username or "@" in username) else "%s\\%s" % (host, username)
+            proc = subprocess.run(["net", "use", unc + "\\IPC$", password or "", "/user:" + user, "/persistent:no"], **flags)
+            if proc.returncode != 0:
+                code = _win_error(proc.stdout)
+                return False, "login to %s failed: %s" % (host, SHUTDOWN_HELP.get(code) or (proc.stdout or "").strip()[:200])
+            logged_in = True
+        proc = subprocess.run(["shutdown", "/s", "/f", "/t", "0", "/m", unc], **flags)
+        out = (proc.stdout or "").strip()
+        if proc.returncode == 0:
+            return True, "Shutdown sent"
+        code = _win_error(out)
+        return False, SHUTDOWN_HELP.get(code) or ((out or "Shutdown refused")[:200] +
+                                                 " - needs an admin account of that PC and remote shutdown allowed")
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, "Shutdown failed: %s" % exc
+    finally:
+        if logged_in:
+            try:
+                subprocess.run(["net", "use", unc + "\\IPC$", "/delete", "/y"], **flags)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+
+def tcp_send(host, port, command, timeout_ms=3000):
+    if not port:
+        return False, "Set the port for the power commands"
+    try:
+        sock = socket.create_connection((host, int(port)), timeout=timeout_ms / 1000.0)
+    except (OSError, ValueError):
+        return False, "No answer on port %s" % port
+    reply = b""
+    try:
+        sock.sendall(decode_escapes(command).encode("latin-1", "replace"))
+        sock.settimeout(0.6)
+        try:
+            reply = sock.recv(2048)
+        except socket.timeout:
+            pass
+    except OSError as exc:
+        return False, "Send failed: %s" % exc
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+    text = reply.decode("utf-8", "replace").strip()
+    return True, ("sent, device replied: " + text[:80]) if text else "sent"
+
+
+def http_request(host, port, target, timeout_ms=4000):
+    method, url = "GET", (target or "").strip()
+    if url.upper().startswith(("POST ", "PUT ")):
+        method, url = url.split(" ", 1)
+        method, url = method.upper(), url.strip()
+    if not url.lower().startswith(("http://", "https://")):
+        url = "http://%s%s%s" % (host, (":%d" % int(port)) if port else "", url if url.startswith("/") else "/" + url)
+    try:
+        req = urllib.request.Request(url, method=method, data=b"" if method != "GET" else None,
+                                     headers={"User-Agent": "ShowMonitor"})
+        code = _HTTP_OPENER.open(req, timeout=timeout_ms / 1000.0).getcode()
+    except urllib.error.HTTPError as exc:
+        return False, "HTTP %d from %s" % (exc.code, url)
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        return False, "No answer from %s (%s)" % (url, exc)
+    return 200 <= code < 400, "HTTP %d" % code
+
+
+def run_power_action(dev, on):
+    method = dev.get("power_method") or "none"
+    host = dev["host"]
+    word = "on" if on else "off"
+    if method == "pjlink":
+        port = dev.get("port") if dev.get("check") == "pjlink" and dev.get("port") else PJLINK_PORT
+        ok, msg = pjlink_command(host, port, dev.get("password", ""), "%1POWR " + ("1" if on else "0"))
+        return ok, ("power on sent (PJLink) - warming up" if on else "standby sent (PJLink)") if ok else msg
+    if method == "wol":
+        return wake_on_lan(dev.get("mac", "")) if on else windows_shutdown(host, dev.get("shutdown_user", ""),
+                                                                           dev.get("shutdown_password", ""))
+    if method == "command":
+        cmd = dev.get("power_on" if on else "power_off") or ""
+        if not cmd:
+            return False, "No power-%s command set" % word
+        return tcp_send(host, dev.get("power_port") or dev.get("port"), cmd)
+    if method == "http":
+        target = dev.get("power_on" if on else "power_off") or ""
+        if not target:
+            return False, "No power-%s URL set" % word
+        return http_request(host, dev.get("power_port") or (dev.get("port") if dev.get("check") == "http" else None), target)
+    return True, "marked as switched %s" % word
+
+
+
+# --------------------------------------------------------------------------- #
+#  Cameras (PTZ view): one connection per camera, shared by every viewer
+# --------------------------------------------------------------------------- #
+
+CAM_MODES = ("none", "snapshot", "mjpeg", "ffmpeg", "ndi")
+_SOI, _EOI = b"\xff\xd8", b"\xff\xd9"
+
+
+def find_ffmpeg():
+    import shutil
+    for cand in (os.path.join(BASE_DIR, "ffmpeg.exe"), os.path.join(BASE_DIR, "ffmpeg", "bin", "ffmpeg.exe"),
+                 os.path.join(BASE_DIR, "ffmpeg")):
+        if os.path.isfile(cand):
+            return cand
+    return shutil.which("ffmpeg") or ""
+
+
+def public_device(dev):
+    """A device without its saved passwords (for sending to a browser)."""
+    out = dict(dev)
+    for key in ("password", "shutdown_password", "cam_password", "snmp_community", "matrix_password"):
+        out["has_" + key] = bool(out.pop(key, ""))
+    return out
+
+
+_FFMPEG_CACHE = {"at": 0.0, "ok": False}
+
+
+def ffmpeg_available():
+    if time.time() - _FFMPEG_CACHE["at"] > 30:
+        _FFMPEG_CACHE["ok"], _FFMPEG_CACHE["at"] = bool(find_ffmpeg()), time.time()
+    return _FFMPEG_CACHE["ok"]
+
+
+def camera_url(dev):
+    """The camera URL with {ip} filled in; a bare path like /snapshot.jpg means http://<device IP>/snapshot.jpg."""
+    url = (dev.get("cam_url") or "").strip().replace("{ip}", dev.get("host", "")).replace("{host}", dev.get("host", ""))
+    if not url:
+        return ""
+    if "://" in url:
+        return url
+    return "http://%s%s" % (dev["host"], url if url.startswith("/") else "/" + url)
+
+
+def redact(text, password=""):
+    """Never show camera logins in errors (ffmpeg likes to print the whole rtsp://user:pass@ URL)."""
+    text = re.sub(r"(://)[^/@\s]+@", r"\1***@", text or "")
+    if password and len(password) >= 3:
+        text = text.replace(password, "***")
+    return text
+
+
+def _cam_opener(url, user, password):
+    handlers = [urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=ssl._create_unverified_context())]
+    if user:
+        mgr = urllib.request.HTTPPasswordMgrWithDefaultRealm()
+        mgr.add_password(None, url, user, password or "")
+        handlers += [urllib.request.HTTPBasicAuthHandler(mgr), urllib.request.HTTPDigestAuthHandler(mgr)]
+    return urllib.request.build_opener(*handlers)
+
+
+def _jpeg_end(buf, start):
+    """Index just past the JPEG that starts at buf[start], or -1 if it isn't all here yet.
+    Header blocks are skipped by their length, so a thumbnail inside the EXIF block can't cut the picture short."""
+    i, n = start + 2, len(buf)
+    while True:
+        if i + 4 > n:
+            return -1
+        if buf[i] != 0xFF:
+            break                      # unusual file: fall back to a plain end-marker search
+        marker = buf[i + 1]
+        if marker == 0xFF:
+            i += 1
+            continue
+        if marker == 0xD9:
+            return i + 2
+        if 0xD0 <= marker <= 0xD7 or marker == 0x01:
+            i += 2
+            continue
+        i += 2 + ((buf[i + 2] << 8) | buf[i + 3])
+        if marker == 0xDA:             # start of the picture data; the end marker can't hide in there
+            break
+    end = buf.find(_EOI, min(i, n))
+    return -1 if end < 0 else end + 2
+
+
+def jpeg_frames(read, stop):
+    """Pull whole JPEG pictures out of a byte stream (MJPEG multipart, or ffmpeg's raw mjpeg output)."""
+    buf = b""
+    while not stop():
+        chunk = read(65536)
+        if not chunk:
+            break
+        buf += chunk
+        while True:
+            start = buf.find(_SOI)
+            if start < 0:
+                buf = buf[-1:]
+                break
+            if start:
+                buf = buf[start:]
+            end = _jpeg_end(buf, 0)
+            if end < 0:
+                if len(buf) > 16 * 1024 * 1024:
+                    buf = b""
+                break
+            yield buf[:end]
+            buf = buf[end:]
+
+
+def jpeg_size(jpg):
+    """(width, height) from a JPEG header, or None."""
+    i, n = 2, len(jpg)
+    while i + 9 < n and jpg[i] == 0xFF:
+        marker = jpg[i + 1]
+        if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+            return (jpg[i + 7] << 8) | jpg[i + 8], (jpg[i + 5] << 8) | jpg[i + 6]
+        if marker == 0xFF:
+            i += 1
+            continue
+        i += 2 + ((jpg[i + 2] << 8) | jpg[i + 3])
+    return None
+
+
+def ffmpeg_hint(text, stalled=None, password=""):
+    text = redact(text, password)          # ffmpeg can print the login: hide it
+    low = text.lower()
+    if "401" in low or "unauthorized" in low:
+        msg = "camera rejected the login - check the camera username/password"
+    elif "404" in low or "not found" in low:
+        msg = "camera says that stream doesn't exist - check the path in the URL"
+    elif "refused" in low:
+        msg = "camera refused the connection - check the port (RTSP is usually 554) and that RTSP is on in the camera"
+    elif "timed out" in low or "timeout" in low or (stalled and stalled[0]):
+        msg = "camera didn't send any video for 15 s - check the IP, port and stream path"
+    elif stalled:
+        msg = "the video froze for 10 s - restarting"
+    elif "invalid data" in low or "unknown format" in low:
+        msg = "that URL isn't a video stream ffmpeg understands"
+    elif "no route" in low or "unreachable" in low:
+        msg = "can't reach the camera (no route) - is the laptop on the camera's network?"
+    else:
+        msg = "no picture from the stream - check the URL"
+    detail = text.strip()[-140:]
+    return msg + (" (ffmpeg: %s)" % detail if detail else "")
+
+
+
+# --------------------------------------------------------------------------- #
+#  NDI: uses the free NDI runtime (comes with NDI Tools). Frames are taken from
+#  NDI's low-bandwidth preview stream and turned into JPEG by ffmpeg.
+# --------------------------------------------------------------------------- #
+
+class _NdiSource(ctypes.Structure):
+    _fields_ = [("p_ndi_name", ctypes.c_char_p), ("p_url_address", ctypes.c_char_p)]
+
+
+class _NdiFindCreate(ctypes.Structure):
+    _fields_ = [("show_local_sources", ctypes.c_bool), ("p_groups", ctypes.c_char_p), ("p_extra_ips", ctypes.c_char_p)]
+
+
+class _NdiRecvCreate(ctypes.Structure):
+    _fields_ = [("source_to_connect_to", _NdiSource), ("color_format", ctypes.c_int), ("bandwidth", ctypes.c_int),
+                ("allow_video_fields", ctypes.c_bool), ("p_ndi_recv_name", ctypes.c_char_p)]
+
+
+class _NdiVideoFrame(ctypes.Structure):
+    _fields_ = [("xres", ctypes.c_int), ("yres", ctypes.c_int), ("FourCC", ctypes.c_uint32),
+                ("frame_rate_N", ctypes.c_int), ("frame_rate_D", ctypes.c_int), ("picture_aspect_ratio", ctypes.c_float),
+                ("frame_format_type", ctypes.c_int), ("timecode", ctypes.c_int64), ("p_data", ctypes.c_void_p),
+                ("line_stride_in_bytes", ctypes.c_int), ("p_metadata", ctypes.c_char_p), ("timestamp", ctypes.c_int64)]
+
+
+def _fourcc(code):
+    return code[0] | (code[1] << 8) | (code[2] << 16) | (code[3] << 24)
+
+
+NDI_PIX = {_fourcc(b"BGRA"): ("bgra", 4), _fourcc(b"BGRX"): ("bgr0", 4), _fourcc(b"RGBA"): ("rgba", 4),
+           _fourcc(b"RGBX"): ("rgb0", 4), _fourcc(b"UYVY"): ("uyvy422", 2)}
+NDI_HELP = "install NDI Tools (free, from ndi.video) on this laptop, then restart Show Monitor"
+
+
+class Ndi(object):
+    lock = threading.Lock()
+    lib, error, version, tried_at = None, "", "", 0.0
+    finder, finder_ips, want_ips = None, "", set()
+
+    @classmethod
+    def _candidates(cls):
+        out = []
+        if IS_WINDOWS:
+            dll = "Processing.NDI.Lib.x64.dll" if sys.maxsize > 2 ** 32 else "Processing.NDI.Lib.x86.dll"
+            out.append(os.path.join(BASE_DIR, dll))
+            for var in ("NDI_RUNTIME_DIR_V6", "NDI_RUNTIME_DIR_V5", "NDI_RUNTIME_DIR_V4"):
+                if os.environ.get(var):
+                    out.append(os.path.join(os.environ[var], dll))
+            pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+            for sub in (r"NDI\NDI 6 Runtime\v6", r"NDI\NDI 6 Tools\Runtime", r"NDI\NDI 5 Runtime\v5", r"NDI\NDI 5 Tools\Runtime",
+                        r"NDI\NDI 6 SDK\Bin\x64", r"NDI\NDI 5 SDK\Bin\x64"):
+                out.append(os.path.join(pf, sub, dll))
+            out.append(dll)
+        elif sys.platform == "darwin":
+            out += [os.path.join(BASE_DIR, "libndi.dylib"), "/usr/local/lib/libndi.dylib",
+                    "/Library/NDI SDK for Apple/lib/macOS/libndi.dylib", "libndi.dylib"]
+            for var in ("NDI_RUNTIME_DIR_V6", "NDI_RUNTIME_DIR_V5"):
+                if os.environ.get(var):
+                    out.insert(1, os.path.join(os.environ[var], "libndi.dylib"))
+        else:
+            for var in ("NDI_RUNTIME_DIR_V6", "NDI_RUNTIME_DIR_V5"):
+                if os.environ.get(var):
+                    out += [os.path.join(os.environ[var], n) for n in ("libndi.so.6", "libndi.so.5", "libndi.so")]
+            out += [os.path.join(BASE_DIR, "libndi.so.6"), os.path.join(BASE_DIR, "libndi.so"), "libndi.so.6", "libndi.so.5", "libndi.so"]
+        return out
+
+    @classmethod
+    def load(cls):
+        """The NDI library, or None (cls.error says why). Retries every 30 s, so installing NDI Tools later works."""
+        with cls.lock:
+            if cls.lib is not None or time.time() - cls.tried_at < 30:
+                return cls.lib
+            cls.tried_at = time.time()
+            lib, last = None, ""
+            for cand in cls._candidates():
+                if os.path.isabs(cand) and not os.path.isfile(cand):
+                    continue
+                try:
+                    lib = ctypes.CDLL(cand)
+                    break
+                except OSError as exc:
+                    last = str(exc)
+            if lib is None:
+                cls.error = ("NDI runtime found but it won't load (%s) - reinstall NDI Tools" % last[:120]) if last and any(
+                    os.path.isfile(c) for c in cls._candidates() if os.path.isabs(c)) else "NDI runtime not found - " + NDI_HELP
+                return None
+            try:
+                c, vp = ctypes, ctypes.c_void_p
+                lib.NDIlib_initialize.restype = c.c_bool
+                lib.NDIlib_version.restype = c.c_char_p
+                lib.NDIlib_find_create_v2.argtypes = [c.POINTER(_NdiFindCreate)]
+                lib.NDIlib_find_create_v2.restype = vp
+                lib.NDIlib_find_wait_for_sources.argtypes = [vp, c.c_uint32]
+                lib.NDIlib_find_wait_for_sources.restype = c.c_bool
+                lib.NDIlib_find_get_current_sources.argtypes = [vp, c.POINTER(c.c_uint32)]
+                lib.NDIlib_find_get_current_sources.restype = c.POINTER(_NdiSource)
+                lib.NDIlib_find_destroy.argtypes = [vp]
+                lib.NDIlib_recv_create_v3.argtypes = [c.POINTER(_NdiRecvCreate)]
+                lib.NDIlib_recv_create_v3.restype = vp
+                lib.NDIlib_recv_destroy.argtypes = [vp]
+                lib.NDIlib_recv_capture_v2.argtypes = [vp, c.POINTER(_NdiVideoFrame), vp, vp, c.c_uint32]
+                lib.NDIlib_recv_capture_v2.restype = c.c_int
+                lib.NDIlib_recv_free_video_v2.argtypes = [vp, c.POINTER(_NdiVideoFrame)]
+                if not lib.NDIlib_initialize():
+                    cls.error = "this CPU can't run NDI"
+                    return None
+                cls.version = (lib.NDIlib_version() or b"").decode("utf-8", "replace")
+            except (AttributeError, OSError) as exc:
+                cls.error = "NDI runtime is too old or damaged (%s) - %s" % (exc, NDI_HELP)
+                return None
+            cls.lib, cls.error = lib, ""
+            return lib
+
+    @classmethod
+    def sources(cls, extra_ips="", wait_ms=0):
+        """[{"name": "PC (vMix - Output 1)", "url": "192.168.1.20:5961", "ip": "192.168.1.20"}, ...]"""
+        lib = cls.load()
+        if lib is None:
+            return None
+        with cls.lock:
+            # NDI normally finds sources by itself (mDNS). The IPs of NDI devices are also asked directly,
+            # which finds them even when the network blocks mDNS or they're on another subnet.
+            for ip in (extra_ips or "").split(","):
+                ip = ip.strip()
+                if ip and re.match(r"^[\w.:-]+$", ip):
+                    cls.want_ips.add(ip)
+            extra_ips = ",".join(sorted(cls.want_ips))
+            if cls.finder is None or extra_ips != cls.finder_ips:
+                if cls.finder:
+                    lib.NDIlib_find_destroy(cls.finder)
+                cfg = _NdiFindCreate(True, None, extra_ips.encode() if extra_ips else None)
+                cls.finder, cls.finder_ips = lib.NDIlib_find_create_v2(ctypes.byref(cfg)), extra_ips
+                wait_ms = max(wait_ms, 2500)    # a new finder needs a moment to hear the network
+            finder = cls.finder
+        if not finder:
+            cls.error = "couldn't start NDI discovery"
+            return None
+        if wait_ms:
+            end = time.time() + wait_ms / 1000.0
+            while time.time() < end:
+                lib.NDIlib_find_wait_for_sources(finder, 300)
+        with cls.lock:
+            count = ctypes.c_uint32(0)
+            arr = lib.NDIlib_find_get_current_sources(finder, ctypes.byref(count))
+            out = []
+            for i in range(count.value):
+                name = (arr[i].p_ndi_name or b"").decode("utf-8", "replace")
+                url = (arr[i].p_url_address or b"").decode("utf-8", "replace")
+                if name and name not in [o["name"] for o in out]:   # same source can be heard twice (two networks)
+                    out.append({"name": name, "url": url, "ip": url.rsplit(":", 1)[0] if url else ""})
+        return sorted(out, key=lambda x: x["name"].lower())
+
+    @classmethod
+    def resolve(cls, name, host, extra_ips=""):
+        """Pick the NDI source: by name (exact, then partial), or - with no name - the one at the device's IP."""
+        for attempt in range(3):
+            found = cls.sources(extra_ips, wait_ms=0 if attempt == 0 else 1500)
+            if found is None:
+                raise ValueError(cls.error)
+            want = (name or "").strip().lower()
+            if want:
+                hits = [s for s in found if s["name"].lower() == want] or [s for s in found if want in s["name"].lower()]
+            else:
+                hits = [s for s in found if s["ip"] == host]
+            if hits:
+                return hits[0]
+        names = ", ".join(s["name"] for s in found[:6]) or "none"
+        if want:
+            raise ValueError("NDI source \"%s\" not found on the network (found: %s)" % (name, names))
+        raise ValueError("no NDI source at %s (found: %s) - pick one with Find NDI sources" % (host, names))
+
+
+class CameraFeed(object):
+    KEYS = ("host", "cam_mode", "cam_url", "cam_user", "cam_password", "cam_fps")
+
+    def __init__(self, dev):
+        self.dev = dict(dev)
+        self.cond = threading.Condition()
+        self.frame, self.frame_at, self.new_at, self.seq = None, 0.0, 0.0, 0
+        self.times = deque(maxlen=80)
+        self.error, self.fps, self.fails = "", 0.0, 0
+        self.last_view = 0.0
+        self.thread, self.proc, self.resp = None, None, None
+        self.closed, self.label = False, ""
+
+    def key(self):
+        return tuple(self.dev.get(k) for k in self.KEYS)
+
+    def touch(self):
+        self.last_view = time.time()
+        with self.cond:
+            if not self.closed and (self.thread is None or not self.thread.is_alive()):
+                self.thread = threading.Thread(target=self._run, name="camera", daemon=True)
+                self.thread.start()
+
+    def idle(self):
+        return self.closed or time.time() - self.last_view > 12
+
+    def stop_upstream(self):
+        for thing in (self.proc, self.resp):
+            try:
+                if thing is self.proc and thing:
+                    thing.kill()
+                elif thing:
+                    thing.close()
+            except Exception:
+                pass
+
+    def close(self):
+        self.closed = True
+        self.stop_upstream()
+        with self.cond:
+            self.cond.notify_all()
+
+    def _set(self, jpg):
+        with self.cond:
+            now = time.time()
+            if jpg == self.frame:          # same picture again (ffmpeg repeats frames for slow cameras)
+                self.frame_at = now
+                return
+            self.times.append(now)
+            while len(self.times) > 2 and now - self.times[0] > 3:
+                self.times.popleft()
+            span = self.times[-1] - self.times[0]
+            self.fps = round((len(self.times) - 1) / span, 1) if span > 0.5 else 0.0
+            self.frame, self.frame_at, self.new_at, self.error, self.fails = jpg, now, now, "", 0
+            self.seq += 1
+            self.cond.notify_all()
+
+    def _nap(self, seconds):
+        end = time.time() + seconds
+        while time.time() < end and not self.idle():
+            time.sleep(0.1)
+
+    def _run(self):
+        dev = self.dev
+        mode, url = dev.get("cam_mode"), camera_url(dev)
+        user, pw = dev.get("cam_user", ""), dev.get("cam_password", "")
+        fps = max(1, min(25, int(dev.get("cam_fps") or 5)))
+        headers = {"User-Agent": "ShowMonitor"}
+        while not self.idle():
+            try:
+                if not url and mode != "ndi":
+                    raise ValueError("no camera URL set")
+                if mode == "snapshot":
+                    started = time.time()
+                    data = _cam_opener(url, user, pw).open(urllib.request.Request(url, headers=headers), timeout=5).read(16 * 1024 * 1024)
+                    pos = data.find(_SOI)
+                    if pos < 0:
+                        raise ValueError("the camera didn't send a JPEG picture - check the snapshot URL")
+                    self._set(data[pos:])
+                    time.sleep(max(0.0, 1.0 / fps - (time.time() - started)))
+                elif mode == "mjpeg":
+                    self.resp = _cam_opener(url, user, pw).open(urllib.request.Request(url, headers=headers), timeout=8)
+                    read = getattr(self.resp, "read1", self.resp.read)
+                    due = 0.0
+                    for jpg in jpeg_frames(read, self.idle):
+                        now = time.time()
+                        if now >= due:                     # keep to the frame rate set for this camera
+                            due = max(due + 1.0 / fps, now - 1.0 / fps)
+                            self._set(jpg)
+                    self.resp.close()
+                    if not self.idle():
+                        raise ValueError("the camera stopped the MJPEG stream")
+                elif mode == "ffmpeg":
+                    exe = find_ffmpeg()
+                    if not exe:
+                        raise ValueError("ffmpeg not found - put ffmpeg.exe next to show_monitor.py (see README)")
+                    src = _url_login(url, user, pw)
+                    cmd = [exe, "-hide_banner", "-loglevel", "error", "-nostdin", "-fflags", "nobuffer", "-flags", "low_delay"]
+                    if src.lower().startswith("rtsp"):
+                        cmd += ["-rtsp_transport", "tcp"]
+                    # wall-clock timestamps: live sources (esp. MJPEG over HTTP) often carry none, which breaks -r pacing
+                    cmd += ["-i", src, "-an", "-vf", "setpts=(RTCTIME-RTCSTART)/(TB*1000000),scale='min(1280,iw)':-2",
+                            "-r", str(fps), "-q:v", "6", "-flush_packets", "1", "-f", "mjpeg", "pipe:1"]
+                    kwargs = {"creationflags": 0x08000000} if IS_WINDOWS else {}
+                    self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kwargs)
+                    errors = deque(maxlen=20)
+
+                    def drain(pipe=self.proc.stderr):
+                        for line in iter(pipe.readline, b""):
+                            errors.append(line.decode("utf-8", "replace").strip())
+                    threading.Thread(target=drain, daemon=True).start()
+                    started, stalled = time.time(), []
+
+                    def watchdog(proc=self.proc):   # ffmpeg can wait forever on a dead camera: give it 15 s
+                        while proc.poll() is None:
+                            time.sleep(1)
+                            first = self.frame_at < started
+                            if self.idle() or time.time() - (started if first else self.frame_at) > (15 if first else 10):
+                                stalled.append(first)
+                                proc.kill()
+                                return
+                    threading.Thread(target=watchdog, daemon=True).start()
+                    for jpg in jpeg_frames(self.proc.stdout.read1, self.idle):
+                        self._set(jpg)
+                    self.stop_upstream()
+                    if not self.idle():
+                        raise ValueError(ffmpeg_hint(" ".join(errors), stalled, pw))
+                elif mode == "ndi":
+                    self._run_ndi(fps)
+                else:
+                    raise ValueError("camera view isn't set up")
+            except urllib.error.HTTPError as exc:
+                self._fail("camera answered HTTP %d%s" % (exc.code, " - check the camera username/password" if exc.code in (401, 403) else
+                                                          " - check the URL" if exc.code == 404 else ""))
+            except urllib.error.URLError as exc:
+                reason = getattr(exc, "reason", exc)
+                if isinstance(reason, socket.timeout) or "timed out" in str(reason):
+                    self._fail("camera didn't answer (timed out) - is it on and is the IP right?")
+                elif "refused" in str(reason).lower():
+                    self._fail("camera refused the connection - wrong port, or its web server is off")
+                else:
+                    self._fail("can't reach the camera: %s" % reason)
+            except socket.timeout:
+                self._fail("camera didn't answer (timed out) - is it on and is the IP right?")
+            except Exception as exc:
+                self._fail(str(exc))
+        self.stop_upstream()
+
+    def _run_ndi(self, fps):
+        exe = find_ffmpeg()
+        if not exe:
+            raise ValueError("ffmpeg not found - NDI pictures need ffmpeg.exe next to show_monitor.py (see README)")
+        lib = Ndi.load()
+        if lib is None:
+            raise ValueError(Ndi.error)
+        src = Ndi.resolve(self.dev.get("cam_url", "").replace("{ip}", self.dev.get("host", "")), self.dev.get("host", ""),
+                          self.dev.get("host", ""))
+        cfg = _NdiRecvCreate(_NdiSource(src["name"].encode("utf-8"), src["url"].encode() if src["url"] else None),
+                             0, 0, False, b"Show Monitor")   # BGRX/BGRA, lowest bandwidth (preview stream), no fields
+        self.label = "NDI: %s (%s)" % (src["name"], src["ip"] or "?")
+        recv = lib.NDIlib_recv_create_v3(ctypes.byref(cfg))
+        if not recv:
+            raise ValueError("couldn't open the NDI source \"%s\"" % src["name"])
+        enc, enc_key, started, last_video, next_due = None, None, time.time(), 0.0, 0.0
+        kwargs = {"creationflags": 0x08000000} if IS_WINDOWS else {}
+        try:
+            while not self.idle():
+                frame = _NdiVideoFrame()
+                kind = lib.NDIlib_recv_capture_v2(recv, ctypes.byref(frame), None, None, 500)
+                if kind == 1:   # video
+                    try:
+                        last_video = time.time()
+                        if last_video < next_due:
+                            continue
+                        next_due = max(next_due + 1.0 / fps, last_video - 1.0 / fps)
+                        pix = NDI_PIX.get(frame.FourCC)
+                        w, h, stride = frame.xres, frame.yres, frame.line_stride_in_bytes
+                        if not pix or w <= 0 or h <= 0 or not frame.p_data:
+                            continue
+                        row = w * pix[1]
+                        raw = ctypes.string_at(frame.p_data, stride * h)
+                    finally:
+                        lib.NDIlib_recv_free_video_v2(recv, ctypes.byref(frame))
+                    if stride != row:
+                        raw = b"".join(raw[i * stride:i * stride + row] for i in range(h))
+                    if enc is None or enc.poll() is not None or enc_key != (w, h, pix[0]):
+                        if enc:
+                            self._kill(enc)
+                        enc_key = (w, h, pix[0])
+                        enc = subprocess.Popen([exe, "-hide_banner", "-loglevel", "error", "-nostdin", "-f", "rawvideo",
+                                                "-pix_fmt", pix[0], "-s", "%dx%d" % (w, h), "-i", "pipe:0", "-an",
+                                                "-vf", "scale='min(1280,iw)':-2", "-q:v", "6", "-flush_packets", "1",
+                                                "-f", "mjpeg", "pipe:1"],
+                                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **kwargs)
+                        self.proc = enc
+                        threading.Thread(target=self._read_jpegs, args=(enc,), daemon=True).start()
+                    try:
+                        enc.stdin.write(raw)
+                        enc.stdin.flush()
+                    except (BrokenPipeError, OSError):
+                        enc = None
+                elif kind == 4:
+                    raise ValueError("lost the NDI connection to \"%s\"" % src["name"])
+                if time.time() - (last_video or started) > (15 if not last_video else 10):
+                    raise ValueError("no video from NDI source \"%s\" for %d s" % (src["name"], 15 if not last_video else 10))
+        finally:
+            if enc:
+                self._kill(enc)
+            lib.NDIlib_recv_destroy(recv)
+
+    def _read_jpegs(self, proc):
+        for jpg in jpeg_frames(proc.stdout.read1, lambda: False):
+            self._set(jpg)
+
+    @staticmethod
+    def _kill(proc):
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+    def _fail(self, msg):
+        with self.cond:
+            self.error = redact(msg)[:240]    # user:pass@ in URLs is hidden; ffmpeg output is cleaned in ffmpeg_hint
+            self.fails += 1
+            self.cond.notify_all()
+        self._nap(min(10, 2 * self.fails))
+
+
+# --------------------------------------------------------------------------- #
+#  Live video: the camera's own H.264, copied (not decoded / re-encoded) into small MP4 fragments for the
+#  browser's Media Source Extensions. Full resolution and frame rate, ~0.3 s behind, ~1-2 % of one core.
+#  One ffmpeg per camera and quality, shared by every screen watching.
+# --------------------------------------------------------------------------- #
+
+LIVE_IDLE_STOP = 12                     # s after the last viewer left
+LIVE_MAX_BYTES = 24 * 1024 * 1024       # keyframe-group cache cap (a camera with very long keyframe gaps)
+
+
+def _mp4_boxes(buf):
+    """Complete top-level boxes at the start of buf: [(type, bytes)], rest."""
+    out, pos = [], 0
+    while len(buf) - pos >= 8:
+        size = struct.unpack(">I", buf[pos:pos + 4])[0]
+        kind = buf[pos + 4:pos + 8].decode("latin-1")
+        if size == 1:
+            if len(buf) - pos < 16:
+                break
+            size = struct.unpack(">Q", buf[pos + 8:pos + 16])[0]
+        if size < 8 or len(buf) - pos < size:
+            break
+        out.append((kind, buf[pos:pos + size]))
+        pos += size
+    return out, buf[pos:]
+
+
+def _mp4_child(box, kind, start=8):
+    """First child box of `kind` inside box bytes."""
+    pos = start
+    while pos + 8 <= len(box):
+        size = struct.unpack(">I", box[pos:pos + 4])[0]
+        if box[pos + 4:pos + 8].decode("latin-1") == kind:
+            return box[pos:pos + size]
+        if size < 8:
+            break
+        pos += size
+    return None
+
+
+def _moof_is_key(moof):
+    """Does this fragment start with a keyframe (sync sample)?"""
+    traf = _mp4_child(moof, "traf")
+    if not traf:
+        return False
+    tfhd, trun = _mp4_child(traf, "tfhd"), _mp4_child(traf, "trun")
+    default = first = None
+    if tfhd:
+        flags = struct.unpack(">I", tfhd[8:12])[0] & 0xFFFFFF
+        pos = 16                                   # after version/flags + track_ID
+        for bit, n in ((0x1, 8), (0x2, 4), (0x8, 4), (0x10, 4)):
+            if flags & bit:
+                pos += n
+        if flags & 0x20:
+            default = struct.unpack(">I", tfhd[pos:pos + 4])[0]
+    if trun:
+        flags = struct.unpack(">I", trun[8:12])[0] & 0xFFFFFF
+        pos = 16                                   # after version/flags + sample_count
+        if flags & 0x1:
+            pos += 4
+        if flags & 0x4:
+            first = struct.unpack(">I", trun[pos:pos + 4])[0]
+        elif flags & 0x400:
+            pos += (4 if flags & 0x100 else 0) + (4 if flags & 0x200 else 0)
+            first = struct.unpack(">I", trun[pos:pos + 4])[0]
+    sample_flags = first if first is not None else default
+    if sample_flags is None:
+        return False
+    return not (sample_flags >> 16) & 1            # sample_is_non_sync_sample == 0
+
+
+def _mp4_codec(moov):
+    """'avc1.64002a' style codec string (H.264), 'hvc1' (H.265) or '' (something else)."""
+    i = moov.find(b"avcC")
+    if i >= 0 and len(moov) > i + 8:
+        return "avc1.%02x%02x%02x" % (moov[i + 5], moov[i + 6], moov[i + 7])
+    if moov.find(b"hvcC") >= 0:
+        return "hvc1"
+    return ""
+
+
+def _mp4_size(moov):
+    """'1920x1080' from the video track header."""
+    i = moov.find(b"tkhd")
+    if i < 4:
+        return ""
+    size = struct.unpack(">I", moov[i - 4:i])[0]
+    box = moov[i - 4:i - 4 + size]
+    if len(box) < 84:
+        return ""
+    w, h = struct.unpack(">II", box[-8:])
+    return "%dx%d" % (w >> 16, h >> 16) if w and h else ""
+
+
+def _url_login(url, user, password):
+    """Put the camera login into the URL for ffmpeg (only ever on this computer)."""
+    if user and "://" in url and "@" not in url.split("://", 1)[1].split("/", 1)[0]:
+        from urllib.parse import quote
+        scheme, rest = url.split("://", 1)
+        url = "%s://%s:%s@%s" % (scheme, quote(user, safe=""), quote(password or "", safe=""), rest)
+    return url
+
+
+def live_source(dev, quality):
+    """The stream for live HD (Camera URL) or SD (Sub stream URL, when there is one)."""
+    if quality == "sd" and dev.get("cam_url_sd"):
+        return camera_url(dict(dev, cam_url=dev["cam_url_sd"]))
+    return camera_url(dev)
+
+
+class LiveFeed(object):
+    def __init__(self, dev, quality):
+        self.dev, self.quality = dict(dev), quality
+        self.cond = threading.Condition()
+        self.init, self.codec, self.size = None, "", ""
+        self.frags, self.frag_bytes = [], 0      # [(seq, bytes)] from the last keyframe on
+        self.seq, self.bytes, self.error = 0, 0, ""
+        self.closed, self.unsupported, self.viewers = False, False, 0
+        self.started = self.last_view = self.last_data = time.time()
+        self.proc, self.src = None, None
+        threading.Thread(target=self._run, name="live", daemon=True).start()
+
+    def _run(self):
+        exe = find_ffmpeg()
+        if not exe:
+            return self._end("ffmpeg not found - put ffmpeg.exe next to show_monitor.py (see README)")
+        url = live_source(self.dev, self.quality)
+        if not url:
+            return self._end("no camera URL set")
+        src, pw = _url_login(url, self.dev.get("cam_user", ""), self.dev.get("cam_password", "")), self.dev.get("cam_password", "")
+        cmd = [exe, "-hide_banner", "-loglevel", "error", "-nostdin", "-fflags", "nobuffer", "-flags", "low_delay",
+               "-probesize", "500000", "-analyzeduration", "1000000"]
+        if src.lower().startswith("rtsp"):
+            cmd += ["-rtsp_transport", "tcp"]
+        cmd += ["-i", src, "-map", "0:v:0", "-an", "-c:v", "copy", "-f", "mp4",
+                "-movflags", "frag_keyframe+empty_moov+default_base_moof", "-frag_duration", "100000", "pipe:1"]
+        kwargs = {"creationflags": 0x08000000} if IS_WINDOWS else {}
+        try:
+            proc = self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, **kwargs)
+        except OSError as exc:
+            return self._end("couldn't start ffmpeg (%s)" % exc)
+        errors, stalled = deque(maxlen=20), []
+
+        def drain(pipe=proc.stderr):
+            for line in iter(pipe.readline, b""):
+                errors.append(line.decode("utf-8", "replace").strip())
+        drainer = threading.Thread(target=drain, daemon=True)
+        drainer.start()
+
+        def watchdog():     # a dead camera can leave ffmpeg waiting forever: 15 s for the start, then 10 s of silence
+            while proc.poll() is None and not self.closed:
+                time.sleep(0.5)
+                first = self.init is None
+                if time.time() - (self.started if first else self.last_data) > (15 if first else 10):
+                    stalled.append(first)
+                    self._kill()
+                    return
+        threading.Thread(target=watchdog, daemon=True).start()
+        buf, pending = b"", []
+        read = getattr(proc.stdout, "read1", proc.stdout.read)
+        try:
+            while not self.closed:
+                chunk = read(65536)
+                if not chunk:
+                    break
+                buf += chunk
+                boxes, buf = _mp4_boxes(buf)
+                for kind, data in boxes:
+                    if kind in ("ftyp", "moov"):
+                        pending.append(data)
+                        if kind == "moov":
+                            codec = _mp4_codec(data)
+                            with self.cond:
+                                self.init, self.codec, self.size = b"".join(pending), codec, _mp4_size(data)
+                                self.last_data = time.time()
+                                if not codec.startswith("avc1"):
+                                    self.unsupported = True
+                                    self.error = ("the camera sends H.265 video: live view needs H.264 (set the camera to H.264, "
+                                                  "or use Pictures)" if codec == "hvc1" else
+                                                  "that stream isn't H.264 video: live view needs H.264 (use Pictures)")
+                                self.cond.notify_all()
+                            pending = []
+                            if self.unsupported:
+                                return self._end("")
+                    elif kind == "moof":
+                        pending = [data]
+                    elif kind == "mdat" and pending and self.init is not None:
+                        frag, key = pending[0] + data, _moof_is_key(pending[0])
+                        pending = []
+                        with self.cond:
+                            self.seq += 1
+                            self.bytes += len(frag)
+                            self.last_data = time.time()
+                            if key:
+                                self.frags, self.frag_bytes = [], 0
+                            self.frags.append((self.seq, frag))
+                            self.frag_bytes += len(frag)
+                            while self.frag_bytes > LIVE_MAX_BYTES and len(self.frags) > 1:
+                                self.frag_bytes -= len(self.frags.pop(0)[1])
+                            self.cond.notify_all()
+        except (OSError, ValueError):
+            pass
+        self._kill()
+        drainer.join(2)
+        if self.closed:
+            return self._end("")
+        hint = ffmpeg_hint(" ".join(errors), stalled, pw) if errors or stalled else "no picture from the stream"
+        self._end(hint.replace("no picture from the stream", "the camera stream stopped" if self.init is not None else "no video from the stream"))
+
+    def _kill(self):
+        try:
+            if self.proc and self.proc.poll() is None:
+                self.proc.kill()
+        except OSError:
+            pass
+
+    def _end(self, msg):
+        with self.cond:
+            if msg and not self.error:
+                self.error = redact(msg, self.dev.get("cam_password", ""))[:240]
+            self.closed = True
+            self.cond.notify_all()
+
+    def stop(self):
+        self.closed = True
+        self._kill()
+        with self.cond:
+            self.cond.notify_all()
+
+
+class LiveHub(object):
+    KEYS = ("host", "cam_mode", "cam_url", "cam_url_sd", "cam_user", "cam_password")
+
+    def __init__(self, monitor):
+        self.monitor = monitor
+        self.lock = threading.Lock()
+        self.feeds = {}
+        self.refused = {}       # (id, quality) -> (settings, message, until): streams that aren't H.264
+        threading.Thread(target=self._janitor, name="live-janitor", daemon=True).start()
+
+    def feed(self, dev_id, quality):
+        """(feed, None) or (None, (HTTP status, message))."""
+        with self.monitor.lock:
+            dev = self.monitor._find(dev_id)
+            dev = dict(dev) if dev else None
+        if not dev or dev.get("cam_mode") != "ffmpeg":
+            return None, (404, "Live video needs a camera set to \"RTSP / video stream\" in its settings.")
+        if quality == "sd" and not dev.get("cam_url_sd"):
+            quality = "hd"
+        key, settings = (dev_id, quality), tuple(dev.get(k) for k in self.KEYS)
+        with self.lock:
+            bad = self.refused.get(key)
+            if bad and bad[0] == settings and time.time() < bad[2]:
+                return None, (415, bad[1])
+            f = self.feeds.get(key)
+            if f is None or f.closed or f.src != settings:
+                if f:
+                    f.stop()
+                f = self.feeds[key] = LiveFeed(dev, quality)
+                f.src = settings
+            f.last_view = time.time()
+        return f, None
+
+    def refuse(self, dev_id, quality, f):
+        with self.lock:
+            self.refused[(dev_id, quality)] = (f.src, f.error, time.time() + 300)
+
+    def watching(self, dev_id):
+        with self.lock:
+            return sum(f.viewers for k, f in self.feeds.items() if k[0] == dev_id and not f.closed)
+
+    def _janitor(self):
+        while True:
+            time.sleep(2)
+            try:
+                with self.lock:
+                    for key, f in list(self.feeds.items()):
+                        if f.closed or (f.viewers <= 0 and time.time() - f.last_view > LIVE_IDLE_STOP):
+                            f.stop()
+                            del self.feeds[key]
+            except Exception:
+                pass
+
+
+def live_probe(dev, quality, timeout=16):
+    """Test camera: can this stream be played live (H.264), and how big is it?"""
+    f = LiveFeed(dev, quality)
+    try:
+        with f.cond:
+            f.cond.wait_for(lambda: (f.init is not None and f.seq > 0) or f.closed, timeout)
+        if f.unsupported or f.init is None:
+            return {"q": quality, "ok": False, "error": f.error or "no video after %d s" % timeout, "codec": f.codec}
+        return {"q": quality, "ok": True, "codec": f.codec, "size": f.size}
+    finally:
+        f.stop()
+
+
+class CameraHub(object):
+    def __init__(self, monitor):
+        self.monitor = monitor
+        self.lock = threading.Lock()
+        self.feeds = {}
+        threading.Thread(target=self._janitor, name="camera-janitor", daemon=True).start()
+
+    def feed(self, dev_id, quality="hd"):
+        with self.monitor.lock:
+            dev = self.monitor._find(dev_id)
+            dev = dict(dev) if dev else None
+        if not dev or (dev.get("cam_mode") or "none") == "none":
+            return None
+        if dev.get("cam_mode") == "ffmpeg" and dev.get("cam_url_sd"):
+            # with a sub stream, every picture comes from it (cards, wall, multiview, big-view Pictures, /stream):
+            # decoding the main stream is the heavy part (Osaka's Pi 4 hit 55 % CPU / 83 C on a 4K main stream).
+            # The main stream is then only used for Live HD, which is copied, not decoded.
+            dev = dict(dev, cam_url=dev["cam_url_sd"])
+        with self.lock:
+            f = self.feeds.get(dev_id)
+            if f is None or f.closed or f.key() != tuple(dev.get(k) for k in CameraFeed.KEYS):
+                if f:
+                    f.close()
+                f = CameraFeed(dev)
+                self.feeds[dev_id] = f
+        f.touch()
+        return f
+
+    def status(self, dev_id):
+        f = self.feeds.get(dev_id)
+        if not f or f.closed:
+            return {"live": False, "error": "", "fps": 0, "size": ""}
+        size = jpeg_size(f.frame) if f.frame else None
+        return {"live": bool(f.frame_at and time.time() - f.frame_at < 6), "error": f.error,
+                "fps": f.fps if f.frame_at and time.time() - f.frame_at < 6 else 0,
+                "size": "%dx%d" % size if size else "", "viewing": not f.idle(), "source": f.label}
+
+    def _janitor(self):
+        while True:
+            time.sleep(5)
+            with self.lock:
+                for dev_id, f in list(self.feeds.items()):
+                    if f.idle() and time.time() - f.last_view > 60:
+                        f.close()
+                        del self.feeds[dev_id]
+                    elif f.idle():
+                        f.stop_upstream()
+
+
+def camera_grab(dev, timeout=None):
+    """'Test camera' in the device form: grab one picture with these (unsaved) settings."""
+    timeout = timeout or (18 if dev.get("cam_mode") in ("ffmpeg", "ndi") else 10)
+    feed = CameraFeed(dev)
+    started = time.time()
+    feed.touch()
+    try:
+        with feed.cond:
+            while feed.frame is None and not feed.error and time.time() - started < timeout:
+                feed.cond.wait(0.5)
+                feed.last_view = time.time()
+        if feed.frame is None:
+            return False, feed.error or "no picture after %d s - check the URL" % timeout, None
+        return True, feed.label, feed.frame
+    finally:
+        feed.close()
+
+
+# --------------------------------------------------------------------------- #
+#  PTZ control: VISCA (over IP / TCP / UDP), PTZOptics-style HTTP, Panasonic AW, ONVIF
+# --------------------------------------------------------------------------- #
+
+PTZ_PROTOCOLS = ("none", "visca_ip", "visca_tcp", "visca_udp", "http_cgi", "panasonic", "onvif")
+PTZ_DEFAULT_PORT = {"visca_ip": 52381, "visca_tcp": 5678, "visca_udp": 1259, "http_cgi": 80, "panasonic": 80, "onvif": 80}
+PTZ_LEASE = 1.5          # a move stops by itself when the screen holding the joystick goes quiet this long
+PTZ_MAX_PRESET = 254
+VISCA_ERRORS = {0x01: "message length error", 0x02: "the camera didn't understand the command",
+                0x03: "camera busy (command buffer full)", 0x04: "command cancelled", 0x05: "no free command socket",
+                0x41: "the camera can't do that right now (powered down, or in its menu?)"}
+
+
+class PtzError(Exception):
+    pass
+
+
+def ptz_port(dev):
+    return int(dev.get("ptz_port") or PTZ_DEFAULT_PORT.get(dev.get("ptz_proto"), 80))
+
+
+def _visca_split(data):
+    msgs, cur = [], bytearray()
+    for b in data:
+        cur.append(b)
+        if b == 0xFF:
+            msgs.append(bytes(cur))
+            cur = bytearray()
+    return msgs
+
+
+class ViscaPtz(object):
+    """VISCA camera, address 1. Sends raw VISCA bytes over one of three IP transports."""
+
+    def __init__(self, dev):
+        self.host, self.port, self.proto = dev["host"], ptz_port(dev), dev["ptz_proto"]
+        self.sock, self.seq, self.focus_manual = None, 0, None
+        self.lock = threading.Lock()
+
+    def close(self):
+        with self.lock:
+            self._drop()
+
+    def _drop(self):
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+        self.sock = None
+
+    def _connect(self):
+        if self.sock is not None:
+            return
+        try:
+            if self.proto == "visca_tcp":
+                self.sock = socket.create_connection((self.host, self.port), timeout=2.0)
+            else:
+                self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                self.sock.connect((self.host, self.port))
+        except socket.timeout:
+            self._drop()
+            raise PtzError("camera didn't answer on port %d - is it on, and is the IP right?" % self.port)
+        except OSError:
+            self._drop()
+            raise PtzError("camera refused the connection on port %d - check the PTZ protocol and port" % self.port)
+        self.sock.settimeout(1.0)
+        if self.proto == "visca_ip":       # Sony VISCA over IP: reset, then number the commands from 0
+            self.seq = 0
+            self._send_ip(0x0200, b"\x01")
+            self.seq = 0
+            try:
+                self._recv_ip(want_control=True)
+            except (socket.timeout, PtzError):
+                pass        # some cameras don't answer the reset; the first real command shows if it's there
+
+    def _send_ip(self, kind, payload):
+        self.sock.send(struct.pack(">HHI", kind, len(payload), self.seq) + payload)
+        self.seq = (self.seq + 1) & 0xFFFFFFFF
+
+    def _recv_ip(self, want_control=False):
+        """One VISCA over IP reply -> its VISCA messages (or [] for a control reply)."""
+        data = self.sock.recv(2048)
+        if len(data) < 8:
+            return []
+        kind = struct.unpack(">H", data[:2])[0]
+        body = data[8:]
+        if kind == 0x0201:
+            if body[:2] == b"\x0f\x01":
+                raise PtzError("sequence")
+            return []
+        return [] if want_control else _visca_split(body)
+
+    def _recv(self):
+        if self.proto == "visca_ip":
+            return self._recv_ip()
+        data = self.sock.recv(2048)
+        if not data:
+            raise OSError("closed")
+        return _visca_split(data)
+
+    def exchange(self, payload, inquiry=False):
+        """Send one VISCA command; wait for the ACK (or the answer to an inquiry)."""
+        with self.lock:
+            for attempt in (1, 2):
+                try:
+                    self._connect()
+                    if self.proto == "visca_ip":
+                        self._send_ip(0x0110 if inquiry else 0x0100, payload)
+                    else:
+                        self.sock.send(payload)
+                    deadline = time.time() + 1.5
+                    while time.time() < deadline:
+                        for msg in self._recv():
+                            if len(msg) >= 3 and msg[1] & 0xF0 == 0x60:
+                                raise PtzError("camera said: %s" % VISCA_ERRORS.get(msg[2], "error %02X" % msg[2]))
+                            if inquiry and len(msg) > 3 and msg[1] & 0xF0 == 0x50:
+                                return msg
+                            if not inquiry and len(msg) >= 3 and msg[1] & 0xF0 in (0x40, 0x50):
+                                return msg
+                    raise socket.timeout()
+                except PtzError as exc:
+                    if str(exc) == "sequence":
+                        self._drop()
+                        if attempt == 1:
+                            continue
+                        raise PtzError("the camera keeps rejecting the VISCA sequence numbers - try VISCA over TCP or UDP without header")
+                    raise
+                except socket.timeout:
+                    self._drop()
+                    raise PtzError("no reply from the camera on %s port %d - check the PTZ protocol and port"
+                                   % ("TCP" if self.proto == "visca_tcp" else "UDP", self.port))
+                except OSError:
+                    self._drop()
+                    if attempt == 2:
+                        raise PtzError("lost the connection to the camera on port %d" % self.port if self.proto == "visca_tcp" else
+                                       "nothing answers on UDP port %d - check the PTZ protocol and port" % self.port)
+        raise PtzError("no reply from the camera")
+
+    def move(self, pan, tilt):
+        ps = max(1, min(24, int(round(abs(pan) * 24))))
+        ts = max(1, min(20, int(round(abs(tilt) * 20))))
+        x = 1 if pan < 0 else 2 if pan > 0 else 3
+        y = 1 if tilt > 0 else 2 if tilt < 0 else 3
+        self.exchange(bytes([0x81, 0x01, 0x06, 0x01, ps, ts, x, y, 0xFF]))
+
+    def zoom(self, z):
+        p = max(0, min(7, int(round(abs(z) * 7))))
+        self.exchange(bytes([0x81, 0x01, 0x04, 0x07, (0x20 | p) if z > 0 else (0x30 | p) if z < 0 else 0x00, 0xFF]))
+
+    def focus(self, f):
+        if f and self.focus_manual is not True:
+            self.exchange(bytes([0x81, 0x01, 0x04, 0x38, 0x03, 0xFF]))
+            self.focus_manual = True
+        self.exchange(bytes([0x81, 0x01, 0x04, 0x08, 0x02 if f > 0 else 0x03 if f < 0 else 0x00, 0xFF]))
+
+    def focus_auto(self):
+        self.exchange(bytes([0x81, 0x01, 0x04, 0x38, 0x02, 0xFF]))
+        self.focus_manual = False
+
+    def preset(self, n, store=False):
+        self.exchange(bytes([0x81, 0x01, 0x04, 0x3F, 0x01 if store else 0x02, n, 0xFF]))
+
+    def home(self):
+        self.exchange(bytes([0x81, 0x01, 0x06, 0x04, 0xFF]))
+
+    def test(self):
+        msg = self.exchange(bytes([0x81, 0x09, 0x00, 0x02, 0xFF]), inquiry=True)
+        if len(msg) >= 7:
+            vendor, model = (msg[2] << 8) | msg[3], (msg[4] << 8) | msg[5]
+            name = {0x0001: "Sony", 0x0020: "Sony"}.get(vendor, "vendor %04X" % vendor)
+            return "VISCA camera answered (%s, model %04X)" % (name, model)
+        return "VISCA camera answered"
+
+
+class HttpCgiPtz(object):
+    """PTZOptics-style /cgi-bin/ptzctrl.cgi (PTZOptics, HuddleCam and many OEM PTZ cameras)."""
+
+    def __init__(self, dev):
+        self.host, self.port = dev["host"], ptz_port(dev)
+        self.user, self.password = dev.get("cam_user", ""), dev.get("cam_password", "")
+
+    def close(self):
+        pass
+
+    def get(self, query):
+        url = "http://%s%s/cgi-bin/ptzctrl.cgi?%s" % (self.host, "" if self.port == 80 else ":%d" % self.port, query)
+        try:
+            with _cam_opener(url, self.user, self.password).open(
+                    urllib.request.Request(url, headers={"User-Agent": "ShowMonitor"}), timeout=2.5) as r:
+                r.read(512)
+        except urllib.error.HTTPError as exc:
+            raise PtzError("camera answered HTTP %d%s" % (exc.code, " - check the camera username/password"
+                                                          if exc.code in (401, 403) else " - this camera may not use this HTTP control"))
+        except (urllib.error.URLError, OSError) as exc:
+            raise PtzError("camera didn't answer on port %d (%s)" % (self.port, getattr(exc, "reason", exc)))
+
+    def move(self, pan, tilt):
+        if not pan and not tilt:
+            return self.get("ptzcmd&ptzstop&0&0")
+        word = ("up" if tilt > 0 else "down" if tilt < 0 else "") + ("left" if pan < 0 else "right" if pan > 0 else "")
+        word = {"upleft": "leftup", "upright": "rightup", "downleft": "leftdown", "downright": "rightdown"}.get(word, word)
+        self.get("ptzcmd&%s&%d&%d" % (word, max(1, min(24, int(round(abs(pan) * 24)))),
+                                      max(1, min(20, int(round(abs(tilt) * 20))))))
+
+    def zoom(self, z):
+        self.get("ptzcmd&zoomstop&0" if not z else "ptzcmd&%s&%d" % ("zoomin" if z > 0 else "zoomout",
+                                                                     max(1, min(7, int(round(abs(z) * 7))))))
+
+    def focus(self, f):
+        self.get("ptzcmd&focusstop&0" if not f else "ptzcmd&%s&5" % ("focusout" if f > 0 else "focusin"))
+
+    def focus_auto(self):
+        raise PtzError("auto focus isn't available over this HTTP control - use the camera's remote or VISCA")
+
+    def preset(self, n, store=False):
+        self.get("ptzcmd&%s&%d" % ("posset" if store else "poscall", n))
+
+    def home(self):
+        self.get("ptzcmd&home&10&10")
+
+    def test(self):
+        self.get("ptzcmd&ptzstop&0&0")
+        return "camera accepted an HTTP PTZ command (stop)"
+
+
+class PanasonicPtz(object):
+    """Panasonic AW-series PTZ: /cgi-bin/aw_ptz?cmd=#...&res=1"""
+
+    def __init__(self, dev):
+        self.host, self.port = dev["host"], ptz_port(dev)
+        self.user, self.password = dev.get("cam_user", ""), dev.get("cam_password", "")
+        self.last = 0.0
+        self.lock = threading.Lock()
+
+    def close(self):
+        pass
+
+    def get(self, cmd, cgi="aw_ptz"):
+        from urllib.parse import quote
+        url = "http://%s%s/cgi-bin/%s?cmd=%s&res=1" % (self.host, "" if self.port == 80 else ":%d" % self.port, cgi, quote(cmd))
+        with self.lock:
+            wait = 0.13 - (time.time() - self.last)     # these cameras want 130 ms between commands
+            if wait > 0:
+                time.sleep(wait)
+            try:
+                with _cam_opener(url, self.user, self.password).open(
+                        urllib.request.Request(url, headers={"User-Agent": "ShowMonitor"}), timeout=2.5) as r:
+                    reply = r.read(256).decode("latin-1", "replace").strip()
+            except urllib.error.HTTPError as exc:
+                raise PtzError("camera answered HTTP %d%s" % (exc.code, " - check the camera username/password" if exc.code in (401, 403) else ""))
+            except (urllib.error.URLError, OSError) as exc:
+                raise PtzError("camera didn't answer on port %d (%s)" % (self.port, getattr(exc, "reason", exc)))
+            finally:
+                self.last = time.time()
+        if re.match(r"^(?:E[123]|eR\d)", reply):
+            raise PtzError("camera said %s: %s" % (reply, {"E1": "command not supported", "E2": "busy", "E3": "value out of range"}
+                                                   .get(reply[:2], "error (in standby?)")))
+        return reply
+
+    def move(self, pan, tilt):
+        p = 50 + int(round(pan * 49))
+        t = 50 + int(round(tilt * 49))
+        self.get("#PTS%02d%02d" % (p, t))
+
+    def zoom(self, z):
+        self.get("#Z%02d" % (50 + int(round(z * 49))))
+
+    def focus(self, f):
+        self.get("#F%02d" % (50 + 25 * f))
+
+    def focus_auto(self):
+        self.get("OAF:1", "aw_cam")
+
+    def preset(self, n, store=False):
+        if not 1 <= n <= 100:
+            raise PtzError("Panasonic presets are numbered 1-100")
+        self.get("#%s%02d" % ("M" if store else "R", n - 1))
+
+    def home(self):
+        self.get("#APC80008000")
+
+    def test(self):
+        reply = self.get("QID", "aw_cam")
+        return "Panasonic camera answered: %s" % (reply.replace("OID:", "") or "OK")
+
+
+class OnvifPtz(object):
+    """ONVIF PTZ service (SOAP with a WS-Security digest login)."""
+    ENV = ('<?xml version="1.0" encoding="UTF-8"?><s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" '
+           'xmlns:tds="http://www.onvif.org/ver10/device/wsdl" xmlns:trt="http://www.onvif.org/ver10/media/wsdl" '
+           'xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl" xmlns:tt="http://www.onvif.org/ver10/schema">'
+           '<s:Header>%s</s:Header><s:Body>%s</s:Body></s:Envelope>')
+
+    def __init__(self, dev):
+        self.host, self.port = dev["host"], ptz_port(dev)
+        self.user, self.password = dev.get("cam_user", ""), dev.get("cam_password", "")
+        self.base = "http://%s%s" % (self.host, "" if self.port == 80 else ":%d" % self.port)
+        self.ptz_url = self.media_url = self.profile = None
+        self.offset, self.info = 0.0, ""
+        self.vel = [0.0, 0.0, 0.0]
+        self.lock = threading.Lock()
+
+    def close(self):
+        pass
+
+    def _security(self):
+        if not self.user:
+            return ""
+        from xml.sax.saxutils import escape
+        nonce = os.urandom(16)
+        created = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() + self.offset))
+        digest = base64.b64encode(hashlib.sha1(nonce + created.encode() + self.password.encode("utf-8")).digest()).decode()
+        return ('<Security s:mustUnderstand="1" xmlns="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd">'
+                '<UsernameToken><Username>%s</Username><Password Type="http://docs.oasis-open.org/wss/2004/01/'
+                'oasis-200401-wss-username-token-profile-1.0#PasswordDigest">%s</Password><Nonce EncodingType="http://docs.oasis-open.org/'
+                'wss/2004/01/oasis-200401-wss-soap-message-security-1.0#Base64Binary">%s</Nonce><Created xmlns="http://docs.oasis-open.org/'
+                'wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd">%s</Created></UsernameToken></Security>'
+                % (escape(self.user), digest, base64.b64encode(nonce).decode(), created))
+
+    def soap(self, url, body, auth=True):
+        import xml.etree.ElementTree as ET
+        data = (self.ENV % (self._security() if auth else "", body)).encode("utf-8")
+        req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/soap+xml; charset=utf-8",
+                                                               "User-Agent": "ShowMonitor"})
+        try:
+            with _cam_opener(url, self.user, self.password).open(req, timeout=3) as r:
+                text = r.read(256 * 1024)
+        except urllib.error.HTTPError as exc:
+            text = exc.read(64 * 1024) if exc.code in (400, 500) else b""
+            reason = " ".join(t.strip() for t in re.findall(r"<[^>]*Text[^>]*>([^<]+)<", text.decode("utf-8", "replace"))[:2] if t.strip())
+            if exc.code in (401, 403) or re.search(r"(?i)not ?authori|sender not auth", reason):
+                raise PtzError("camera rejected the ONVIF login - check the camera username/password (and that ONVIF users are set up in the camera)")
+            raise PtzError("camera said: %s" % (reason or "HTTP %d" % exc.code))
+        except (urllib.error.URLError, OSError) as exc:
+            raise PtzError("no ONVIF answer on port %d (%s) - is ONVIF switched on in the camera?" % (self.port, getattr(exc, "reason", exc)))
+        try:
+            return ET.fromstring(text)
+        except ET.ParseError:
+            raise PtzError("the camera's ONVIF reply didn't make sense")
+
+    @staticmethod
+    def _local(tag):
+        return tag.rsplit("}", 1)[-1]
+
+    def _find(self, root, name):
+        for el in root.iter():
+            if self._local(el.tag) == name:
+                return el
+        return None
+
+    def _fix_url(self, url):
+        """Cameras often report an XAddr with another IP (NAT / VPN): keep its path, use the address we reach it on."""
+        p = urlparse(url or "")
+        return self.base + (p.path or "/onvif/device_service") if p.path else None
+
+    def setup(self):
+        if self.profile:
+            return
+        dev_url = self.base + "/onvif/device_service"
+        try:
+            root = self.soap(dev_url, "<tds:GetSystemDateAndTime/>", auth=False)
+            utc = self._find(root, "UTCDateTime")
+            if utc is not None:
+                v = {self._local(e.tag): int(e.text) for e in utc.iter() if e.text and e.text.strip().isdigit()}
+                cam = datetime(v["Year"], v["Month"], v["Day"], v["Hour"], v["Minute"], v["Second"])
+                self.offset = (cam - datetime(*time.gmtime()[:6])).total_seconds()
+        except (PtzError, KeyError, ValueError):
+            pass
+        root = self.soap(dev_url, "<tds:GetCapabilities><tds:Category>All</tds:Category></tds:GetCapabilities>")
+        for el in root.iter():
+            name = self._local(el.tag)
+            if name in ("PTZ", "Media"):
+                x = next((c for c in el if self._local(c.tag) == "XAddr"), None)
+                if x is not None and x.text:
+                    if name == "PTZ":
+                        self.ptz_url = self._fix_url(x.text.strip())
+                    else:
+                        self.media_url = self._fix_url(x.text.strip())
+        if not self.ptz_url:
+            raise PtzError("this camera doesn't offer ONVIF PTZ control")
+        root = self.soap(self.media_url or dev_url, "<trt:GetProfiles/>")
+        profiles = [el for el in root.iter() if self._local(el.tag) == "Profiles"]
+        best = next((p for p in profiles if any(self._local(c.tag) == "PTZConfiguration" for c in p)), profiles[0] if profiles else None)
+        if best is None or not best.get("token"):
+            raise PtzError("the camera has no ONVIF media profile to control")
+        self.profile = best.get("token")
+
+    def call(self, body):
+        from xml.sax.saxutils import escape
+        with self.lock:
+            self.setup()
+            self.soap(self.ptz_url, body % {"p": escape(self.profile)})
+
+    def _send_vel(self):
+        pan, tilt, zoom = self.vel
+        if not pan and not tilt and not zoom:
+            self.call("<tptz:Stop><tptz:ProfileToken>%(p)s</tptz:ProfileToken><tptz:PanTilt>true</tptz:PanTilt>"
+                      "<tptz:Zoom>true</tptz:Zoom></tptz:Stop>")
+        else:
+            self.call('<tptz:ContinuousMove><tptz:ProfileToken>%%(p)s</tptz:ProfileToken><tptz:Velocity>'
+                      '<tt:PanTilt x="%.2f" y="%.2f"/><tt:Zoom x="%.2f"/></tptz:Velocity></tptz:ContinuousMove>' % (pan, tilt, zoom))
+
+    def move(self, pan, tilt):
+        self.vel[0], self.vel[1] = pan, tilt
+        self._send_vel()
+
+    def zoom(self, z):
+        self.vel[2] = z
+        self._send_vel()
+
+    def focus(self, f):
+        if f:
+            raise PtzError("focus isn't controlled over ONVIF here - leave the camera on auto focus")
+
+    def focus_auto(self):
+        raise PtzError("focus isn't controlled over ONVIF here - leave the camera on auto focus")
+
+    def preset(self, n, store=False):
+        self.call("<tptz:%s><tptz:ProfileToken>%%(p)s</tptz:ProfileToken><tptz:PresetToken>%d</tptz:PresetToken></tptz:%s>"
+                  % ("SetPreset" if store else "GotoPreset", n, "SetPreset" if store else "GotoPreset"))
+
+    def home(self):
+        self.call("<tptz:GotoHomePosition><tptz:ProfileToken>%(p)s</tptz:ProfileToken></tptz:GotoHomePosition>")
+
+    def test(self):
+        with self.lock:
+            self.setup()      # first: it reads the camera's clock, which the login depends on
+            root = self.soap(self.base + "/onvif/device_service", "<tds:GetDeviceInformation/>")
+            info = " ".join(filter(None, [(self._find(root, k).text or "").strip() if self._find(root, k) is not None else ""
+                                          for k in ("Manufacturer", "Model")]))
+        return "ONVIF camera answered%s, PTZ profile %s" % ((": " + info) if info else "", self.profile)
+
+
+PTZ_DRIVERS = {"visca_ip": ViscaPtz, "visca_tcp": ViscaPtz, "visca_udp": ViscaPtz, "http_cgi": HttpCgiPtz,
+               "panasonic": PanasonicPtz, "onvif": OnvifPtz}
+
+
+def _q(value, step=0.05):
+    """Joystick values -1..1 rounded to 5 % steps, so tiny wiggles don't flood the camera with commands."""
+    try:
+        v = max(-1.0, min(1.0, float(value or 0)))
+    except (TypeError, ValueError):
+        v = 0.0
+    v = round(v / step) * step
+    return 0.0 if abs(v) < 0.08 else round(v, 2)
+
+
+class PtzControl(object):
+    """One camera: remembers what it's doing so only changes are sent, and stops moves whose lease ran out."""
+    KEYS = ("host", "ptz_proto", "ptz_port", "cam_user", "cam_password")
+
+    def __init__(self, dev):
+        self.dev = dict(dev)
+        self.driver = PTZ_DRIVERS[dev["ptz_proto"]](dev)
+        self.lock = threading.Lock()
+        self.pan = self.tilt = self.zoom = 0.0
+        self.focus = 0
+        self.lease = 0.0
+        self.last_stop_try = 0.0
+
+    def key(self):
+        return tuple(self.dev.get(k) for k in self.KEYS)
+
+    def moving(self):
+        return bool(self.pan or self.tilt or self.zoom or self.focus)
+
+    def drive(self, pan, tilt, zoom, focus):
+        with self.lock:
+            self.lease = time.time() + PTZ_LEASE
+            if (pan, tilt) != (self.pan, self.tilt):
+                self.driver.move(pan, tilt)
+                self.pan, self.tilt = pan, tilt
+            if zoom != self.zoom:
+                self.driver.zoom(zoom)
+                self.zoom = zoom
+            if focus != self.focus:
+                self.driver.focus(focus)
+                self.focus = focus
+
+    def stop(self):
+        """Stop everything - always sent, even if we think the camera is already still."""
+        with self.lock:
+            self.last_stop_try = time.time()
+            errors = []
+            for name, fn in (("pan/tilt", lambda: self.driver.move(0, 0)), ("zoom", lambda: self.driver.zoom(0)),
+                             ("focus", lambda: self.driver.focus(0))):
+                if name == "focus" and not self.focus:
+                    continue
+                try:
+                    fn()
+                    if name == "pan/tilt":
+                        self.pan = self.tilt = 0.0
+                    elif name == "zoom":
+                        self.zoom = 0.0
+                    else:
+                        self.focus = 0
+                except PtzError as exc:
+                    errors.append(str(exc))
+            if errors:
+                raise PtzError(errors[0])
+
+
+class PtzHub(object):
+    def __init__(self, monitor):
+        self.monitor = monitor
+        self.lock = threading.Lock()
+        self.ctl = {}
+        threading.Thread(target=self._watchdog, name="ptz-watchdog", daemon=True).start()
+
+    def get(self, dev_id):
+        with self.monitor.lock:
+            dev = self.monitor._find(dev_id)
+            if dev is None:
+                raise KeyError(dev_id)
+            dev = dict(dev)
+        if (dev.get("ptz_proto") or "none") == "none":
+            raise ValidationError("PTZ control isn't set up for this camera (edit the device, Camera view section).")
+        with self.lock:
+            c = self.ctl.get(dev_id)
+            if c is None or c.key() != tuple(dev.get(k) for k in PtzControl.KEYS):
+                if c:
+                    c.driver.close()
+                c = self.ctl[dev_id] = PtzControl(dev)
+            c.dev = dev
+        return c
+
+    def command(self, dev_id, data):
+        """-> (ok, message). Actions: drive {pan, tilt, zoom, focus}, stop, preset {num, store}, home, focus_auto."""
+        c = self.get(dev_id)
+        action = str(data.get("action") or "")
+        try:
+            if action == "drive":
+                f = data.get("focus") or 0
+                c.drive(_q(data.get("pan")), _q(data.get("tilt")), _q(data.get("zoom")),
+                        (1 if f > 0 else -1 if f < 0 else 0) if isinstance(f, (int, float)) else 0)
+                return True, ""
+            if action == "stop":
+                c.stop()
+                return True, "stopped"
+            if action == "preset":
+                try:
+                    n = int(data.get("num"))
+                except (TypeError, ValueError):
+                    raise ValidationError("Unknown preset.")
+                if not 0 <= n <= PTZ_MAX_PRESET:
+                    raise ValidationError("Preset numbers go from 0 to %d." % PTZ_MAX_PRESET)
+                store = bool(data.get("store"))
+                label = next((p["label"] for p in c.dev.get("ptz_presets") or [] if p["num"] == n), "")
+                name = "preset %d%s" % (n, (" (%s)" % label) if label else "")
+                failed = None
+                with c.lock:
+                    if c.moving():
+                        try:
+                            c.driver.move(0, 0)
+                            c.driver.zoom(0)
+                            c.pan = c.tilt = c.zoom = 0.0
+                        except PtzError:
+                            pass
+                    try:
+                        c.driver.preset(n, store)
+                    except PtzError as exc:
+                        failed = exc
+                if failed is not None:          # log it after letting go of the camera's lock (monitor lock never under another lock)
+                    if store:
+                        with self.monitor.lock:
+                            self.monitor.add_event("INFO", c.dev, "PTZ: couldn't store %s - %s" % (name, failed))
+                    raise failed
+                if store:
+                    with self.monitor.lock:
+                        self.monitor.add_event("INFO", c.dev, "PTZ: current position stored as %s" % name)
+                    return True, "Stored as %s" % name
+                return True, "Going to %s" % name
+            if action == "home":
+                with c.lock:
+                    c.driver.home()
+                return True, "Going home"
+            if action == "focus_auto":
+                with c.lock:
+                    c.driver.focus_auto()
+                    c.focus = 0
+                return True, "Auto focus on"
+            raise ValidationError("Unknown PTZ action.")
+        except PtzError as exc:
+            return False, str(exc)
+        except (ValidationError, KeyError):
+            raise
+        except Exception as exc:       # odd reply from the camera: report it, never break the request
+            return False, "unexpected answer from the camera (%s)" % exc
+
+    def forget(self, dev_id):
+        with self.lock:
+            c = self.ctl.pop(dev_id, None)
+        if c:
+            c.driver.close()
+
+    def _watchdog(self):
+        while True:
+            time.sleep(0.2)
+            with self.lock:
+                ctls = list(self.ctl.values())
+            now = time.time()
+            for c in ctls:
+                if c.moving() and now > c.lease and now - c.last_stop_try > 1.0:
+                    try:
+                        c.stop()       # the screen holding the joystick went quiet (closed, Wi-Fi dropped...)
+                    except Exception:
+                        pass           # tried again in a second; this thread must never die
+
+
+def ptz_test(dev):
+    """'Test PTZ' in the device form: ask the camera who it is (doesn't move it)."""
+    if (dev.get("ptz_proto") or "none") == "none":
+        raise ValidationError("Pick how to control the camera first.")
+    drv = PTZ_DRIVERS[dev["ptz_proto"]](dev)
+    started = time.time()
+    try:
+        return {"ok": True, "message": drv.test(), "ms": int((time.time() - started) * 1000)}
+    except PtzError as exc:
+        return {"ok": False, "message": str(exc)}
+    except Exception as exc:       # odd reply from the camera: report it, never break the request
+        return {"ok": False, "message": "unexpected answer from the camera (%s)" % exc}
+    finally:
+        drv.close()
+
+
+# --------------------------------------------------------------------------- #
+#  Audio levels: meters read from the mixer (Behringer X32 / Midas M32 over OSC)
+# --------------------------------------------------------------------------- #
+
+AUDIO_SOURCES = ("none", "x32")
+X32_PORT = 10023
+DAY_NAMES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+# where each point lives in the X32 meter blocks: /meters/0 = 32 ch, 8 aux in, 8 FX returns, 16 buses, 6 matrices;
+# /meters/2 = 16 buses, 6 matrices, main L, main R, mono
+X32_POINTS = {"ch": (32, "m0", 0, "/ch/%02d/config/name", "Ch %d"),
+              "aux": (8, "m0", 32, "/auxin/%02d/config/name", "Aux in %d"),
+              "fx": (8, "m0", 40, "/fxrtn/%02d/config/name", "FX return %d"),
+              "bus": (16, "m0", 48, "/bus/%02d/config/name", "Bus %d"),
+              "mtx": (6, "m0", 64, "/mtx/%02d/config/name", "Matrix %d")}
+X32_MAIN = {"main": ("Main L/R", "/main/st/config/name"), "mainl": ("Main L", "/main/st/config/name"),
+            "mainr": ("Main R", "/main/st/config/name"), "mono": ("Mono", "/main/m/config/name")}
+
+
+def audio_point_keys():
+    keys = []
+    for kind, (count, _b, _o, _p, _d) in X32_POINTS.items():
+        keys += ["%s%d" % (kind, i) for i in range(1, count + 1)]
+    return keys + list(X32_MAIN)
+
+
+def parse_audio_points(raw):
+    """'ch1 Main Audio L' per line (or a list of {key, label}) -> [{key, label}]."""
+    if isinstance(raw, str):
+        items = []
+        for line in re.split(r"[\n;|]", raw):
+            if not line.strip():
+                continue
+            m = re.match(r"^\s*(ch|aux|fx|bus|mtx|matrix|mainl|mainr|main|mono)\s*(\d{0,2})(?:\s*[:=,.)\-]\s*|\s+|$)(.*?)\s*$", line, re.I)
+            if not m:
+                raise ValidationError("Audio lines start with what to watch: ch1, bus3, mtx1, main... (not \"%s\")" % line.strip()[:30])
+            kind, label = m.group(1).lower().replace("matrix", "mtx"), m.group(3)
+            side = re.match(r"^([LR])(?:\s+(.*))?$", label, re.I) if kind == "main" else None
+            if side:                                   # "main L" / "main R" = one side of the main bus
+                kind, label = "main" + side.group(1).lower(), side.group(2) or ""
+            items.append({"key": kind + m.group(2).lstrip("0"), "label": label})
+        raw = items
+    valid, out, seen = set(audio_point_keys()), [], set()
+    for item in (raw or [])[:32]:
+        if not isinstance(item, dict):
+            continue
+        key = str(item.get("key") or "").lower().strip()
+        if key not in valid:
+            raise ValidationError("Unknown audio point \"%s\" (use ch1-32, aux1-8, fx1-8, bus1-16, mtx1-6, main, mainl, mainr, mono)." % key)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({"key": key, "label": str(item.get("label") or "").strip()[:30]})
+    return out
+
+
+def parse_audio_hours(text):
+    """'09:30-17:30' or 'Tue-Sun 09:30-17:30', several separated by ; -> [(days, start_min, end_min)]."""
+    rules = []
+    for part in re.split(r"[;\n]+", text or ""):
+        part = part.strip()
+        if not part:
+            continue
+        m = re.fullmatch(r"(?:([A-Za-z]{3})[a-z]*(?:\s*-\s*([A-Za-z]{3})[a-z]*)?\s+)?(\d{1,2})[:.](\d{2})\s*-\s*(\d{1,2})[:.](\d{2})", part)
+        days = set(range(7))
+        if m and m.group(1):
+            try:
+                d1 = DAY_NAMES.index(m.group(1).lower())
+                d2 = DAY_NAMES.index(m.group(2).lower()) if m.group(2) else d1
+            except ValueError:
+                m = None
+            else:
+                days = set((d1 + i) % 7 for i in range((d2 - d1) % 7 + 1))
+        if not m or int(m.group(3)) > 23 or int(m.group(5)) > 24 or int(m.group(4)) > 59 or int(m.group(6)) > 59:
+            raise ValidationError("Alarm hours look like 09:30-17:30 or Tue-Sun 09:30-17:30 (several separated by ;).")
+        rules.append((days, int(m.group(3)) * 60 + int(m.group(4)), int(m.group(5)) * 60 + int(m.group(6))))
+    return rules
+
+
+def audio_hours_now(text, now=None):
+    try:
+        rules = parse_audio_hours(text)
+    except ValidationError:
+        return True
+    if not rules:
+        return True
+    now = now or datetime.now()
+    wd, mins = now.weekday(), now.hour * 60 + now.minute
+    for days, start, end in rules:
+        if start <= end:
+            if wd in days and start <= mins < end:
+                return True
+        elif (wd in days and mins >= start) or ((wd - 1) % 7 in days and mins < end):   # over midnight
+            return True
+    return False
+
+
+def _osc(addr, *args):
+    pad = lambda b: b + b"\0" * (4 - len(b) % 4)
+    tags = "," + "".join("s" if isinstance(a, str) else "i" for a in args)
+    out = pad(addr.encode()) + pad(tags.encode())
+    for a in args:
+        out += pad(a.encode()) if isinstance(a, str) else struct.pack(">i", a)
+    return out
+
+
+def _osc_parse(data):
+    """-> (address, [args]) for the string / int / float / blob messages an X32 sends."""
+    def text(i):
+        end = data.index(b"\0", i)
+        return data[i:end].decode("latin-1"), (end + 4) & ~3
+    addr, i = text(0)
+    tags, i = text(i) if i < len(data) else (",", i)
+    args = []
+    for t in tags[1:]:
+        if t == "s":
+            v, i = text(i)
+        elif t == "i":
+            v, i = struct.unpack(">i", data[i:i + 4])[0], i + 4
+        elif t == "f":
+            v, i = struct.unpack(">f", data[i:i + 4])[0], i + 4
+        elif t == "b":
+            n = struct.unpack(">i", data[i:i + 4])[0]
+            v, i = data[i + 4:i + 4 + n], (i + 4 + n + 3) & ~3
+        else:
+            break
+        args.append(v)
+    return addr, args
+
+
+class X32Meters(object):
+    """Keeps the meters of one X32 / M32 coming in (the desk stops sending them 10 s after each request)."""
+
+    def __init__(self, host, port=X32_PORT):
+        self.host, self.port = host, int(port or X32_PORT)
+        self.blocks, self.frame_at, self.names, self.error = {}, 0.0, {}, ""
+        self.model, self.last_use = "", time.time()
+        self.closed = False
+        self.name_paths = {}
+        for kind, (count, _b, _o, path, _d) in X32_POINTS.items():
+            for i in range(1, count + 1):
+                self.name_paths[path % i] = [kind + str(i)]
+        self.name_paths["/main/st/config/name"] = ["main", "mainl", "mainr"]
+        self.name_paths["/main/m/config/name"] = ["mono"]
+        threading.Thread(target=self._run, name="x32-meters", daemon=True).start()
+
+    def close(self):
+        self.closed = True
+
+    def live(self):
+        return time.time() - self.frame_at < 5
+
+    def db(self, key):
+        """Current level in dBFS (-128 = nothing), or None if no meters are coming in."""
+        if not self.live():
+            return None
+        if key in X32_MAIN:
+            m2 = self.blocks.get("m2") or ()
+            vals = {"mainl": m2[22:23], "mainr": m2[23:24], "main": m2[22:24], "mono": m2[24:25]}[key]
+        else:
+            kind, n = re.match(r"([a-z]+)(\d+)", key).groups()
+            _c, block, offset, _p, _d = X32_POINTS[kind]
+            vals = (self.blocks.get(block) or ())[offset + int(n) - 1:offset + int(n)]
+        if not vals:
+            return None
+        v = max(vals)
+        return max(-128.0, min(10.0, 20 * math.log10(v))) if v > 4e-7 else -128.0
+
+    def name(self, key):
+        n = self.names.get(key, "")
+        if n and key in ("mainl", "mainr"):
+            return n + (" L" if key == "mainl" else " R")
+        return n
+
+    def default_name(self, key):
+        if key in X32_MAIN:
+            return X32_MAIN[key][0]
+        kind, n = re.match(r"([a-z]+)(\d+)", key).groups()
+        return X32_POINTS[kind][4] % int(n)
+
+    def _run(self):
+        sock, next_sub, next_names = None, 0.0, 0.0
+        while not self.closed:
+            try:
+                if sock is None:
+                    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                    sock.connect((self.host, self.port))
+                    sock.settimeout(0.5)
+                    sock.send(_osc("/info"))
+                now = time.time()
+                if now >= next_sub:
+                    sock.send(_osc("/meters", "/meters/0"))
+                    sock.send(_osc("/meters", "/meters/2"))
+                    next_sub = now + 8
+                    if not self.live() and self.frame_at == 0 and now - self.last_use > 3:
+                        self.error = "no answer from a mixer at %s (UDP %d) - is that the X32 / M32's IP? For a Dante box, set Mixer IP to the desk" % (self.host, self.port)
+                if now >= next_names:      # names: a few at a time (a burst loses replies), missing ones asked again
+                    missing = [pth for pth, keys in self.name_paths.items() if keys[0] not in self.names]
+                    queue = list(self.name_paths) if now - getattr(self, "_names_full", 0) > 60 else missing
+                    if queue is self.name_paths or len(queue) == len(self.name_paths):
+                        self._names_full = now
+                    self._name_queue = queue
+                    next_names = now + (5 if missing else 60)
+                for path in getattr(self, "_name_queue", [])[:8]:
+                    sock.send(_osc(path))
+                self._name_queue = getattr(self, "_name_queue", [])[8:]
+                self._handle(sock.recv(8192))
+            except socket.timeout:
+                if self.frame_at and not self.live():
+                    self.error = "the mixer stopped sending meters"
+            except (OSError, ValueError, struct.error, IndexError):
+                self.error = "no answer from a mixer at %s (UDP %d) - is that the X32 / M32's IP? For a Dante box, set Mixer IP to the desk" % (self.host, self.port)
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+                sock, next_sub, next_names = None, 0.0, 0.0
+                time.sleep(2)
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def _handle(self, data):
+        addr, args = _osc_parse(data)
+        if addr in ("/meters/0", "/meters/2") and args and isinstance(args[0], bytes) and len(args[0]) >= 4:
+            blob = args[0]
+            n = struct.unpack("<i", blob[:4])[0]
+            if 0 < n <= (len(blob) - 4) // 4:
+                self.blocks["m0" if addr == "/meters/0" else "m2"] = struct.unpack("<%df" % n, blob[4:4 + 4 * n])
+                self.frame_at, self.error = time.time(), ""
+        elif addr in self.name_paths and args and isinstance(args[0], str):
+            for key in self.name_paths[addr]:
+                self.names[key] = args[0].strip()
+        elif addr == "/info" and len(args) >= 3:
+            self.model = "%s %s" % (args[2], args[3] if len(args) > 3 else "")
+
+
+class AudioHub(object):
+    """Reads the meters of every mixer in the device list and turns them into NO AUDIO / too loud states."""
+
+    def __init__(self, monitor):
+        self.m = monitor
+        self.lock = threading.Lock()
+        self.readers = {}
+        self.quiet_since, self.loud_since = {}, {}
+        threading.Thread(target=self._loop, name="audio", daemon=True).start()
+
+    def reader(self, host, port, create=True):
+        key = (host, int(port or X32_PORT))
+        with self.lock:
+            r = self.readers.get(key)
+            if (r is None or r.closed) and create:
+                r = self.readers[key] = X32Meters(host, key[1])
+            if r is not None:
+                r.last_use = time.time() if create else r.last_use
+        return r
+
+    def points(self, dev, rdr):
+        out = []
+        for p in dev.get("audio_points") or []:
+            db = rdr.db(p["key"]) if rdr else None
+            out.append({"key": p["key"], "name": p.get("label") or (rdr.name(p["key"]) if rdr else "") or
+                        (rdr.default_name(p["key"]) if rdr else p["key"]), "db": None if db is None else round(db, 1)})
+        return out
+
+    def _loop(self):
+        while True:
+            time.sleep(0.5)
+            try:
+                self.tick()
+            except Exception as exc:          # this thread must never die
+                safe_print("audio: %s" % exc)
+
+    def tick(self):
+        with self.m.lock:
+            devs = [dict(d) for d in self.m.devices if d.get("enabled", True) and (d.get("audio_src") or "none") != "none"]
+        used = set()
+        for d in devs:
+            rdr = self.reader(d.get("audio_host") or d["host"], d.get("audio_port"))
+            used.add((rdr.host, rdr.port))
+            self.evaluate(d, rdr)
+        with self.lock:
+            for key, r in list(self.readers.items()):
+                if key not in used and time.time() - r.last_use > 30:     # e.g. a "Find channels" from the device form
+                    r.close()
+                    del self.readers[key]
+
+    def evaluate(self, d, rdr):
+        now, t = time.time(), now_ts()
+        silence_db, silence_s = d.get("audio_silence_db", -60), d.get("audio_silence_s", 10)
+        loud_db, loud_s = d.get("audio_loud_db"), d.get("audio_loud_s", 3)
+        points, silent, loud = self.points(d, rdr), [], []
+        for p in points:
+            k = (d["id"], p["key"])
+            p["state"] = "ok"
+            if p["db"] is None:
+                self.quiet_since.pop(k, None)
+                self.loud_since.pop(k, None)
+                p["state"] = "na"
+                continue
+            if p["db"] < silence_db:
+                self.quiet_since.setdefault(k, now)
+            else:
+                self.quiet_since.pop(k, None)
+            if loud_db is not None and p["db"] > loud_db:
+                self.loud_since.setdefault(k, now)
+            else:
+                self.loud_since.pop(k, None)
+            if k in self.quiet_since and now - self.quiet_since[k] >= silence_s:
+                p["state"] = "silent"
+                silent.append(p["name"])
+            elif k in self.loud_since and now - self.loud_since[k] >= loud_s:
+                p["state"] = "loud"
+                loud.append(p["name"])
+        hours = audio_hours_now(d.get("audio_hours"))
+        armed = hours and d.get("power_expect") != "off"
+        if not rdr.live():
+            new, text = "na", rdr.error or "waiting for meters from the mixer..."
+        elif silent and armed:
+            new, text = "silent", "NO AUDIO: " + ", ".join(silent)
+        elif loud and armed:
+            new, text = "loud", "too loud: " + ", ".join(loud)
+        else:
+            new, text = "ok", "" if armed else ("audio alarms off outside " + d.get("audio_hours") if not hours else "audio alarms off (switched off)")
+        with self.m.lock:
+            rt = self.m.runtime.get(d["id"])
+            real = self.m._find(d["id"])
+            if rt is None or real is None:
+                return
+            rt.aud_points, rt.aud_live, rt.aud_text, rt.aud_armed = points, rdr.live(), text, armed
+            rt.aud_model = rdr.model.strip()
+            old = rt.aud_state
+            if new == old:
+                return
+            if new == "silent":
+                rt.aud_acked = False
+                self.m.add_event("NOSIG", real, "%s (below %g dB for %d s)" % (text, silence_db, silence_s))
+            elif old == "silent":
+                self.m.add_event("SIGOK", real, "audio back (after %s)" % fmt_duration(t - (rt.aud_since or t)))
+            if new == "loud":
+                self.m.add_event("INFO", real, "%s (above %g dB for %d s)" % (text, loud_db, loud_s))
+            if new == "na" and old in ("ok", "silent", "loud"):
+                self.m.add_event("INFO", real, "audio meters stopped - %s" % text)
+            rt.aud_state, rt.aud_since = new, t
+
+    def scan(self, host, port):
+        """'Find channels' in the device form: every point on the desk with its name and level."""
+        rdr = self.reader(host, port)
+        deadline, want = time.time() + 7, len(audio_point_keys())
+        while time.time() < deadline and not (rdr.live() and len(rdr.names) >= want):
+            time.sleep(0.1)
+        if not rdr.live():
+            return {"ok": False, "error": rdr.error or "no meters from %s - is that the X32 / M32's IP, and is it on?" % host}
+        pts = []
+        for key in audio_point_keys():
+            if key in ("mainl", "mainr"):
+                continue
+            db = rdr.db(key)
+            pts.append({"key": key, "name": rdr.name(key), "default": rdr.default_name(key), "db": None if db is None else round(db, 1)})
+        return {"ok": True, "model": rdr.model.strip(), "points": pts}
+
+
+# --------------------------------------------------------------------------- #
+#  PC stats: CPU / GPU / RAM / temperatures from the Show Monitor Agent on each computer
+# --------------------------------------------------------------------------- #
+
+AGENT_PORT = 8770
+SM_PORT = [8765]          # our own port, told to agents so they can fetch updates from us
+
+
+def short_gpu(name):
+    n = re.sub(r"\((?:R|TM)\)|NVIDIA |GeForce |Laptop GPU|Graphics|AMD |Radeon\(TM\) ", "", name or "", flags=re.I)
+    return re.sub(r"\s+", " ", n).strip() or "GPU"
+
+
+WATCH_GRACE = 30        # a program / screen must be missing this long before the card says so (restarts, input switching)
+
+
+def proc_key(name):
+    """'Resolume Arena.exe' / 'arena' -> comparable form (lower case, no .exe)."""
+    n = str(name or "").strip().lower()
+    return n[:-4] if n.endswith(".exe") else n
+
+
+class StatsHub(object):
+    """Looks for a Show Monitor Agent on every device in the list (once a minute) and reads the ones it finds every 10 s."""
+    POLL, PROBE = 10, 60
+
+    def __init__(self, monitor):
+        self.m = monitor
+        self.lock = threading.Lock()
+        self.due, self.found, self.fails, self.busy, self.busy_since = {}, {}, {}, set(), {}
+        self.watch_since = {}
+        self.pool = ThreadPoolExecutor(max_workers=8)
+        threading.Thread(target=self._loop, name="pc-stats", daemon=True).start()
+
+    def _loop(self):
+        while True:
+            time.sleep(1)
+            try:
+                now = time.time()
+                with self.m.lock:
+                    devs = [dict(d) for d in self.m.devices if d.get("enabled", True) and d.get("stats", "auto") != "off"]
+                for d in devs:
+                    with self.lock:
+                        if d["id"] in self.busy or self.due.get(d["id"], 0) > now:
+                            continue
+                        self.busy.add(d["id"])
+                    self.pool.submit(self._check, d)
+            except Exception as exc:          # this thread must never die
+                safe_print("pc stats: %s" % exc)
+
+    def fetch(self, host, port, timeout=6):
+        url = "http://%s:%d/stats" % (host, port)
+        req = urllib.request.Request(url, headers={"User-Agent": "ShowMonitor", "X-Show-Monitor-Port": str(SM_PORT[0])})
+        with _HTTP_OPENER.open(req, timeout=timeout) as r:
+            data = json.loads(r.read(512 * 1024).decode("utf-8", "replace"))
+        if not isinstance(data, dict) or data.get("agent") != "ShowMonitorAgent":
+            raise ValueError("not a Show Monitor Agent")
+        return data
+
+    def _check(self, d):
+        dev_id, port = d["id"], int(d.get("stats_port") or AGENT_PORT)
+        try:
+            if not self.found.get(dev_id):     # not known yet: is anything listening on the agent port at all?
+                try:
+                    socket.create_connection((d["host"], port), timeout=0.8).close()
+                except OSError:
+                    self.due[dev_id] = time.time() + self.PROBE
+                    return
+            data = self.fetch(d["host"], port)
+            self.found[dev_id], self.fails[dev_id] = True, 0
+            self.due[dev_id] = time.time() + self.POLL
+            self.apply(dev_id, data)
+        except Exception:
+            self.fails[dev_id] = self.fails.get(dev_id, 0) + 1
+            if self.fails[dev_id] >= 3:
+                self.found[dev_id] = False     # back to looking once a minute; the card says the agent stopped answering
+            self.due[dev_id] = time.time() + (self.POLL if self.found.get(dev_id) else self.PROBE)
+        finally:
+            with self.lock:
+                self.busy.discard(dev_id)
+
+    def apply(self, dev_id, data):
+        now = time.time()
+        with self.m.lock:
+            dev, rt = self.m._find(dev_id), self.m.runtime.get(dev_id)
+            if dev is None or rt is None:
+                return
+            hot_c, busy_pct = self.m.settings.get("hot_c", 85), self.m.settings.get("busy_pct", 95)
+            cpu, ram = data.get("cpu") or {}, data.get("ram") or {}
+            gpus = [g for g in data.get("gpus") or [] if isinstance(g, dict)]
+            problems = []
+            temps = [("CPU", cpu.get("temp"))] + [(short_gpu(g.get("name")) if len(gpus) > 1 else "GPU", g.get("temp")) for g in gpus]
+            was_hot = "running hot" in (rt.stats_warn or "")
+            limit = hot_c - 5 if was_hot else hot_c      # once hot, stay "hot" until 5 °C below the limit (no on / off flapping at 84-85)
+            hot = ["%s %.0f °C" % (n, t) for n, t in temps if isinstance(t, (int, float)) and t >= limit]
+            if hot:
+                problems.append("running hot: " + ", ".join(hot))
+            use = cpu.get("usage")
+            if isinstance(use, (int, float)) and use >= (busy_pct - 10 if "CPU at" in (rt.stats_warn or "") else busy_pct):
+                self.busy_since.setdefault(dev_id, now)
+                if now - self.busy_since[dev_id] >= 30:
+                    problems.append("CPU at %.0f %% for %s" % (use, fmt_duration(now - self.busy_since[dev_id])))
+            else:
+                self.busy_since.pop(dev_id, None)
+            if isinstance(ram.get("usage"), (int, float)) and ram["usage"] >= 95:
+                problems.append("RAM %.0f %% full" % ram["usage"])
+            for disk in data.get("disks") or []:
+                if disk.get("total_gb") and disk.get("free_gb") is not None and disk["free_gb"] < max(2.0, disk["total_gb"] * 0.05):
+                    problems.append("disk %s almost full (%.0f GB free)" % (disk.get("name", ""), disk["free_gb"]))
+            text = "; ".join(problems)
+            old = rt.stats_warn
+            rt.stats, rt.stats_at, rt.stats_warn = data, now, text
+            self.watch(dev, rt, data, now)
+            if text and not old:
+                self.m.add_event("INFO", dev, "PC " + text)
+            elif old and not text:
+                t = cpu.get("temp")
+                self.m.add_event("INFO", dev, "PC back to normal (CPU %s%s)" % ("%.0f %%" % use if isinstance(use, (int, float)) else "?",
+                                                                               ", %.0f °C" % t if isinstance(t, (int, float)) else ""))
+
+    def watch(self, dev, rt, data, now):
+        """Programs that must be running and screens that must be connected (when the agent reports them)."""
+        want_procs, want_screens = dev.get("watch_procs") or [], int(dev.get("watch_displays") or 0)
+        if not want_procs and not want_screens:
+            rt.watch_state, rt.watch_items, rt.watch_text = "na", [], ""
+            return
+        running = set(proc_key(p) for p in data.get("procs") or []) if isinstance(data.get("procs"), list) else None
+        screens = data.get("displays") if isinstance(data.get("displays"), list) else None
+        items, stopped, short = [], [], ""
+        for p in want_procs:
+            ok = None if running is None else proc_key(p) in running
+            items.append({"kind": "program", "name": p, "ok": ok})
+            if ok is False:
+                stopped.append(p)
+        if want_screens:
+            have = None if screens is None else len(screens)
+            items.append({"kind": "screens", "name": "Screens", "ok": None if have is None else have >= want_screens,
+                          "have": have, "want": want_screens, "list": [("%s (%s)" % (x.get("name"), x.get("port"))) for x in screens or []]})
+            if have is not None and have < want_screens:
+                short = "%d of %d screen%s connected" % (have, want_screens, "" if want_screens == 1 else "s")
+        rt.watch_items = items
+        if running is None and screens is None:
+            rt.watch_state, rt.watch_text = "na", "update the Show Monitor Agent on this PC to watch programs and screens"
+            return
+        bad = bool(stopped or short)
+        armed = dev.get("power_expect") != "off" and not (rt.power_grace_until and now_ts() < rt.power_grace_until)
+        if bad and armed:
+            self.watch_since.setdefault(dev["id"], now)
+        else:
+            self.watch_since.pop(dev["id"], None)
+        new = "bad" if bad and armed and now - self.watch_since.get(dev["id"], now) >= WATCH_GRACE else "ok"
+        parts = (["PROGRAM STOPPED: " + ", ".join(stopped)] if stopped else []) + (["SCREEN MISSING: " + short] if short else [])
+        text = "; ".join(parts)
+        if new == "bad" and rt.watch_state != "bad":
+            rt.watch_since = now_ts()
+            self.m.add_event("NOSIG", dev, text)
+        elif new == "ok" and rt.watch_state == "bad":
+            self.m.add_event("SIGOK", dev, "programs and screens OK again (after %s)" % fmt_duration(now_ts() - (rt.watch_since or now_ts())))
+        elif new == "bad" and text != rt.watch_text:
+            self.m.add_event("INFO", dev, "still not right: " + text)
+        rt.watch_state = new
+        rt.watch_text = text if new == "bad" else ("" if not bad else text + " (checking...)")
+
+    def probe_now(self, host, port):
+        """'Check now' in the device form."""
+        try:
+            data = self.fetch(host, int(port or AGENT_PORT), timeout=8)
+        except (OSError, ValueError) as exc:
+            return {"ok": False, "error": "no Show Monitor Agent answering on %s port %s (%s). Install it on that computer: see README, PC stats."
+                    % (host, port or AGENT_PORT, getattr(exc, "reason", exc))}
+        return {"ok": True, "stats": data}
+
+
+# --------------------------------------------------------------------------- #
+#  Network switches over SNMP v2c (read-only): ports, speed, errors, PoE, which device is on which port
+# --------------------------------------------------------------------------- #
+
+SNMP_PORT = 161
+OID_SYS = {"descr": "1.3.6.1.2.1.1.1.0", "uptime": "1.3.6.1.2.1.1.3.0", "name": "1.3.6.1.2.1.1.5.0"}
+OID_IF = {"descr": "1.3.6.1.2.1.2.2.1.2", "type": "1.3.6.1.2.1.2.2.1.3", "admin": "1.3.6.1.2.1.2.2.1.7", "oper": "1.3.6.1.2.1.2.2.1.8",
+          "in_err": "1.3.6.1.2.1.2.2.1.14", "out_err": "1.3.6.1.2.1.2.2.1.20", "name": "1.3.6.1.2.1.31.1.1.1.1",
+          "in_oct": "1.3.6.1.2.1.31.1.1.1.6", "out_oct": "1.3.6.1.2.1.31.1.1.1.10", "speed": "1.3.6.1.2.1.31.1.1.1.15",
+          "alias": "1.3.6.1.2.1.31.1.1.1.18"}
+OID_POE = "1.3.6.1.2.1.105.1.1.1.6"          # pethPsePortDetectionStatus.<group>.<port>
+OID_BRIDGE_PORT = "1.3.6.1.2.1.17.1.4.1.2"   # dot1dBasePortIfIndex.<bridge port> -> ifIndex
+OID_FDB = "1.3.6.1.2.1.17.4.3.1.2"           # dot1dTpFdbPort.<mac 6 numbers> -> bridge port
+OID_QFDB = "1.3.6.1.2.1.17.7.1.2.2.1.2"      # dot1qTpFdbPort.<vlan>.<mac 6 numbers> -> bridge port
+ETHER_TYPES = (6, 62, 69, 117)               # ethernetCsmacd, fastEther, fastEtherFX, gigabitEthernet
+POE_STATES = {1: "off", 2: "searching", 3: "on", 4: "fault", 5: "test", 6: "fault"}
+
+
+class SnmpError(Exception):
+    pass
+
+
+def _ber_len(n):
+    if n < 0x80:
+        return bytes([n])
+    b = n.to_bytes((n.bit_length() + 7) // 8, "big")
+    return bytes([0x80 | len(b)]) + b
+
+
+def _ber(tag, payload):
+    return bytes([tag]) + _ber_len(len(payload)) + payload
+
+
+def _ber_int(v):
+    return _ber(0x02, int(v).to_bytes(max(1, (int(v).bit_length() + 8) // 8), "big", signed=True))
+
+
+def _ber_oid(oid):
+    arcs = [int(x) for x in oid.strip(".").split(".")]
+    out = bytearray([40 * arcs[0] + arcs[1]])
+    for a in arcs[2:]:
+        chunk = [a & 0x7F]
+        a >>= 7
+        while a:
+            chunk.append(0x80 | (a & 0x7F))
+            a >>= 7
+        out += bytes(reversed(chunk))
+    return _ber(0x06, bytes(out))
+
+
+def _ber_read(data, i):
+    """-> (tag, value bytes, next index)"""
+    tag = data[i]
+    n = data[i + 1]
+    i += 2
+    if n & 0x80:
+        k = n & 0x7F
+        n = int.from_bytes(data[i:i + k], "big")
+        i += k
+    return tag, data[i:i + n], i + n
+
+
+def _oid_str(b):
+    arcs = [b[0] // 40, b[0] % 40]
+    v = 0
+    for x in b[1:]:
+        v = (v << 7) | (x & 0x7F)
+        if not x & 0x80:
+            arcs.append(v)
+            v = 0
+    return ".".join(str(a) for a in arcs)
+
+
+def _snmp_value(tag, v):
+    if tag == 0x02:
+        return int.from_bytes(v, "big", signed=True)
+    if tag in (0x41, 0x42, 0x43, 0x46):          # Counter32, Gauge32, TimeTicks, Counter64
+        return int.from_bytes(v, "big")
+    if tag == 0x04:
+        return v
+    if tag == 0x06:
+        return _oid_str(v)
+    if tag == 0x40:
+        return ".".join(str(x) for x in v)
+    return None                                    # NULL, noSuchObject, noSuchInstance, endOfMibView
+
+
+def snmp_message(community, pdu_tag, request_id, varbind_oids, non_rep=0, max_rep=0):
+    vbs = b"".join(_ber(0x30, _ber_oid(o) + b"\x05\x00") for o in varbind_oids)
+    pdu = _ber(pdu_tag, _ber_int(request_id) + _ber_int(non_rep) + _ber_int(max_rep) + _ber(0x30, vbs))
+    return _ber(0x30, _ber_int(1) + _ber(0x04, community.encode("latin-1", "replace")) + pdu)
+
+
+def snmp_parse(data):
+    """-> (request_id, error_status, [(oid, tag, value)])"""
+    _t, msg, _ = _ber_read(data, 0)
+    i = 0
+    _t, _ver, i = _ber_read(msg, i)
+    _t, _comm, i = _ber_read(msg, i)
+    _pt, pdu, _ = _ber_read(msg, i)
+    j = 0
+    _t, rid, j = _ber_read(pdu, j)
+    _t, err, j = _ber_read(pdu, j)
+    _t, _idx, j = _ber_read(pdu, j)
+    _t, vbl, j = _ber_read(pdu, j)
+    out, k = [], 0
+    while k < len(vbl):
+        _t, vb, k = _ber_read(vbl, k)
+        _t, oid, m = _ber_read(vb, 0)
+        tag, val, _ = _ber_read(vb, m)
+        out.append((_oid_str(oid), tag, _snmp_value(tag, val)))
+    return int.from_bytes(rid, "big", signed=True), int.from_bytes(err, "big"), out
+
+
+class SnmpClient(object):
+    """SNMP v2c, read-only: get + bulk walk."""
+
+    def __init__(self, host, community="public", port=SNMP_PORT, timeout=2.0, retries=1):
+        self.host, self.community, self.port = host, community or "public", int(port or SNMP_PORT)
+        self.timeout, self.retries, self.rid = timeout, retries, int(time.time()) & 0x7FFF
+
+    def _ask(self, tag, oids, max_rep=0):
+        self.rid = (self.rid + 1) & 0x7FFFFFFF
+        msg = snmp_message(self.community, tag, self.rid, oids, 0, max_rep)
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.settimeout(self.timeout)
+        try:
+            for _attempt in range(self.retries + 1):
+                try:
+                    sock.sendto(msg, (self.host, self.port))
+                    while True:
+                        data, _a = sock.recvfrom(65535)
+                        rid, err, vbs = snmp_parse(data)
+                        if rid == self.rid:
+                            if err:
+                                raise SnmpError("the switch answered with SNMP error %d" % err)
+                            return vbs
+                except socket.timeout:
+                    continue
+                except ConnectionResetError:
+                    raise SnmpError("nothing answers SNMP on %s port %d (switched off in the switch?)" % (self.host, self.port))
+        finally:
+            sock.close()
+        raise SnmpError("no SNMP answer from %s - is SNMP on in the switch, and is the community right?" % self.host)
+
+    def get(self, oids):
+        return {o: v for o, t, v in self._ask(0xA0, list(oids)) if t not in (0x80, 0x81, 0x82)}
+
+    def walk(self, base, limit=4000):
+        out, cur = {}, base
+        while len(out) < limit:
+            vbs = self._ask(0xA5, [cur], max_rep=25)
+            if not vbs:
+                break
+            for oid, tag, val in vbs:
+                if tag == 0x82 or not oid.startswith(base + "."):
+                    return out
+                out[oid[len(base) + 1:]] = val
+                cur = oid
+            if cur == vbs[-1][0] and len(vbs) < 25:
+                break
+        return out
+
+
+def _text(v):
+    return v.decode("utf-8", "replace").strip("\x00 ").strip() if isinstance(v, bytes) else ("" if v is None else str(v))
+
+
+def switch_poll(client, want_fdb=True):
+    """One read of a switch -> {sys, ports {ifIndex: {...}}, fdb {mac: ifIndex}, at}."""
+    sysv = client.get(OID_SYS.values())
+    sysinfo = {k: _text(sysv.get(o)) if k != "uptime" else sysv.get(o) for k, o in OID_SYS.items()}
+    cols = {k: client.walk(o) for k, o in OID_IF.items()}
+    ports = {}
+    for idx, t in cols["type"].items():
+        if t not in ETHER_TYPES or "." in idx:
+            continue
+        ports[int(idx)] = {"index": int(idx), "name": _text(cols["name"].get(idx)) or _text(cols["descr"].get(idx)) or "port %s" % idx,
+                           "alias": _text(cols["alias"].get(idx)), "oper": {1: "up", 2: "down"}.get(cols["oper"].get(idx), "other"),
+                           "admin": {1: "up", 2: "off"}.get(cols["admin"].get(idx), "?"), "speed": cols["speed"].get(idx) or 0,
+                           "in_err": cols["in_err"].get(idx), "out_err": cols["out_err"].get(idx),
+                           "in_oct": cols["in_oct"].get(idx), "out_oct": cols["out_oct"].get(idx), "poe": None}
+    try:                                           # PoE: <group>.<port> -> the n-th physical port of that unit
+        poe = client.walk(OID_POE)
+    except SnmpError:
+        poe = {}
+    order = sorted(ports)
+    for key, val in poe.items():
+        try:
+            _g, p = (int(x) for x in key.split(".")[:2])
+        except ValueError:
+            continue
+        if 1 <= p <= len(order):
+            ports[order[p - 1]]["poe"] = POE_STATES.get(val, "?")
+    fdb = {}
+    if want_fdb:
+        try:
+            bridge = {int(k): v for k, v in client.walk(OID_BRIDGE_PORT).items() if "." not in k}
+            raw = client.walk(OID_QFDB) or {}
+            items = [(k.split(".")[1:], v) for k, v in raw.items()] if raw else [(k.split("."), v) for k, v in client.walk(OID_FDB).items()]
+            for arcs, bport in items:
+                if len(arcs) == 6 and bport in bridge:
+                    fdb[":".join("%02X" % int(a) for a in arcs)] = bridge[bport]
+        except (SnmpError, ValueError):
+            pass
+    return {"sys": sysinfo, "ports": ports, "fdb": fdb, "at": time.time()}
+
+
+def snmp_test(dev):
+    """'Test SNMP' in the device form."""
+    try:
+        c = SnmpClient(dev["host"], dev.get("snmp_community") or "public", dev.get("snmp_port"), timeout=2.5)
+        r = switch_poll(c, want_fdb=True)
+    except (SnmpError, OSError, ValueError, IndexError) as exc:
+        return {"ok": False, "message": str(exc) if isinstance(exc, SnmpError) else "the answer didn't make sense (%s)" % exc}
+    p = r["ports"].values()
+    return {"ok": True, "message": "%s: %d ports (%d up), %d MAC addresses seen%s" % (
+        r["sys"]["name"] or dev["host"], len(r["ports"]), sum(1 for x in p if x["oper"] == "up"), len(r["fdb"]),
+        ", PoE" if any(x["poe"] for x in p) else ""), "descr": r["sys"]["descr"][:200]}
+
+
+def fmt_bps(bps):
+    if bps is None:
+        return ""
+    for unit, n in (("Gb/s", 1e9), ("Mb/s", 1e6), ("kb/s", 1e3)):
+        if bps >= n:
+            return "%.1f %s" % (bps / n, unit)
+    return "%d b/s" % bps
+
+
+class SwitchHub(object):
+    """Reads every switch with SNMP on (ports every 15 s, address table every 2 min) and works out who is on which port."""
+    POLL, FDB_EVERY = 15, 120
+
+    def __init__(self, monitor):
+        self.m = monitor
+        self.lock = threading.Lock()
+        self.data, self.prev, self.next, self.fdb_at, self.busy = {}, {}, {}, {}, set()
+        self.port_of = {}                # device id -> (switch id, ifIndex)
+        self.err_hist = {}               # (switch id, ifIndex) -> deque of (t, total errors)
+        self.err_logged, self.oper_seen, self.arp, self.arp_at = {}, {}, {}, 0.0
+        self.pool = ThreadPoolExecutor(max_workers=4)
+        threading.Thread(target=self._loop, name="switches", daemon=True).start()
+
+    def _loop(self):
+        while True:
+            time.sleep(1)
+            try:
+                now = time.time()
+                with self.m.lock:
+                    sws = [dict(d) for d in self.m.devices if d.get("enabled", True) and d.get("snmp", "off") != "off"]
+                for d in sws:
+                    with self.lock:
+                        if d["id"] in self.busy or self.next.get(d["id"], 0) > now:
+                            continue
+                        self.busy.add(d["id"])
+                    self.pool.submit(self._poll, d)
+                if now - self.arp_at > 60:
+                    self.arp_at = now
+                    try:
+                        self.arp = {ip: mac.upper() for ip, mac in read_arp_table().items()}
+                    except Exception:
+                        pass
+                self._map()
+            except Exception as exc:        # this thread must never die
+                safe_print("switches: %s" % exc)
+
+    def _poll(self, d):
+        sid = d["id"]
+        try:
+            want_fdb = time.time() - self.fdb_at.get(sid, 0) > self.FDB_EVERY
+            c = SnmpClient(d["host"], d.get("snmp_community") or "public", d.get("snmp_port"))
+            r = switch_poll(c, want_fdb)
+            old = self.data.get(sid)
+            if not want_fdb and old:
+                r["fdb"] = old.get("fdb", {})
+            else:
+                self.fdb_at[sid] = time.time()
+            if old and old.get("ports"):
+                dt = max(1.0, r["at"] - old["at"])
+                for idx, p in r["ports"].items():
+                    o = old["ports"].get(idx)
+                    if o:
+                        for k, ok in (("in_bps", "in_oct"), ("out_bps", "out_oct")):
+                            if p[ok] is not None and o.get(ok) is not None and p[ok] >= o[ok]:
+                                p[k] = (p[ok] - o[ok]) * 8 / dt
+            r["error"] = ""
+            self.data[sid] = r
+            self._events(d, r)
+        except Exception as exc:
+            msg = str(exc) if isinstance(exc, SnmpError) else "couldn't read the switch (%s)" % exc
+            old = self.data.get(sid) or {"ports": {}, "fdb": {}, "sys": {}, "at": 0}
+            old["error"] = msg
+            self.data[sid] = old
+        finally:
+            self.next[sid] = time.time() + self.POLL
+            with self.lock:
+                self.busy.discard(sid)
+
+    def _map(self):
+        """device -> the switch port its MAC is learned on (the edge port: the one with the fewest MACs behind it)."""
+        counts = {}
+        for sid, r in self.data.items():
+            for mac, idx in (r.get("fdb") or {}).items():
+                counts[(sid, idx)] = counts.get((sid, idx), 0) + 1
+        with self.m.lock:
+            devs = [(d["id"], (d.get("mac") or self.arp.get(d["host"], "")).upper()) for d in self.m.devices]
+        out = {}
+        for did, mac in devs:          # keep the last known port: a link that goes down drops the MAC from the switch's table
+            old = self.port_of.get(did)
+            if old and old[1] in ((self.data.get(old[0]) or {}).get("ports") or {}):
+                out[did] = old
+            if not mac:
+                continue
+            best = None
+            for sid, r in self.data.items():
+                idx = (r.get("fdb") or {}).get(mac)
+                if idx is not None and (best is None or counts[(sid, idx)] < counts[best]):
+                    best = (sid, idx)
+            if best:
+                out[did] = best
+        self.port_of = out
+
+    def devices_on(self, sid, idx):
+        return [did for did, where in self.port_of.items() if where == (sid, idx)]
+
+    def _events(self, sw, r):
+        now = time.time()
+        counts = {}
+        for idx in (r.get("fdb") or {}).values():
+            counts[idx] = counts.get(idx, 0) + 1
+        with self.m.lock:
+            names = {d["id"]: d["name"] for d in self.m.devices}
+        for idx, p in r["ports"].items():
+            key = (sw["id"], idx)
+            ours = [names[d] for d in self.devices_on(sw["id"], idx) if d in names]
+            uplink = counts.get(idx, 0) >= 4
+            who = (" (" + ", ".join(ours[:3]) + ")") if ours else (" (uplink)" if uplink else "")
+            before = self.oper_seen.get(key)
+            self.oper_seen[key] = p["oper"]
+            if before and before != p["oper"] and (ours or uplink) and p["oper"] in ("up", "down"):
+                with self.m.lock:
+                    real = self.m._find(sw["id"])
+                    if real:
+                        self.m.add_event("INFO", real, "port %s %s%s" % (p["name"], "DOWN" if p["oper"] == "down" else "up again", who))
+            if p["in_err"] is None and p["out_err"] is None:
+                continue
+            total = (p["in_err"] or 0) + (p["out_err"] or 0)
+            hist = self.err_hist.setdefault(key, deque(maxlen=40))
+            hist.append((now, total))
+            recent = [v for t, v in hist if now - t <= 300]           # errors added within the last 5 minutes
+            rise = total - min(recent) if recent else 0
+            p["err_rise"] = rise if rise > 0 else 0
+            if rise >= 10 and now - self.err_logged.get(key, 0) > 1800 and (ours or uplink):
+                self.err_logged[key] = now
+                with self.m.lock:
+                    real = self.m._find(sw["id"])
+                    if real:
+                        self.m.add_event("INFO", real, "port %s%s: errors rising (+%d in 5 min) - check the cable / connector" % (p["name"], who, rise))
+
+    # ----- for the dashboard -----
+    def summary(self, sid):
+        r = self.data.get(sid)
+        if not r:
+            return {"live": False, "error": "", "ports": []}
+        ports = sorted(r["ports"].values(), key=lambda p: p["index"])
+        return {"live": bool(r.get("at")) and time.time() - r["at"] < 60 and not r.get("error"), "error": r.get("error", ""),
+                "name": r["sys"].get("name", ""), "descr": r["sys"].get("descr", "")[:160],
+                "total": len(ports), "up": sum(1 for p in ports if p["oper"] == "up"),
+                "poe_on": sum(1 for p in ports if p["poe"] == "on"), "poe_fault": sum(1 for p in ports if p["poe"] == "fault"),
+                "err_ports": sum(1 for p in ports if p.get("err_rise")),
+                "strip": [{"n": p["name"], "s": p["oper"], "poe": p["poe"], "e": bool(p.get("err_rise")), "i": p["index"]} for p in ports]}
+
+    def detail(self, sid):
+        r = self.data.get(sid)
+        if not r:
+            return None
+        with self.m.lock:
+            names = {d["id"]: (d["name"], d["host"]) for d in self.m.devices}
+        counts = {}
+        for idx in (r.get("fdb") or {}).values():
+            counts[idx] = counts.get(idx, 0) + 1
+        out = []
+        for p in sorted(r["ports"].values(), key=lambda p: p["index"]):
+            out.append({"index": p["index"], "name": p["name"], "alias": p["alias"], "oper": p["oper"], "admin": p["admin"],
+                        "speed": p["speed"], "poe": p["poe"], "in": fmt_bps(p.get("in_bps")), "out": fmt_bps(p.get("out_bps")),
+                        "err_rise": p.get("err_rise", 0), "errors": (p["in_err"] or 0) + (p["out_err"] or 0), "macs": counts.get(p["index"], 0),
+                        "devices": [{"id": did, "name": names[did][0], "host": names[did][1]} for did in self.devices_on(sid, p["index"]) if did in names]})
+        return dict(self.summary(sid), ports=out, uptime=r["sys"].get("uptime"))
+
+    def where(self, did):
+        """For a normal device card: which switch / port it's on."""
+        loc = self.port_of.get(did)
+        if not loc:
+            return None
+        sid, idx = loc
+        r = self.data.get(sid) or {}
+        p = (r.get("ports") or {}).get(idx)
+        if not p:
+            return None
+        with self.m.lock:
+            sw = self.m._find(sid)
+        return {"switch_id": sid, "switch": (sw or {}).get("name") or r["sys"].get("name", ""), "port": p["name"], "oper": p["oper"],
+                "speed": p["speed"], "poe": p["poe"], "err_rise": p.get("err_rise", 0),
+                "stale": not r.get("at") or time.time() - r["at"] > 60 or bool(r.get("error"))}
+
+
+def pjlink_probe(ip, timeout_ms=600):
+    """For the network scan: does this IP speak PJLink? -> {} / {"pjlink": True, "name": ...}"""
+    try:
+        sock = socket.create_connection((ip, PJLINK_PORT), timeout=timeout_ms / 1000.0)
+    except OSError:
+        return {}
+    try:
+        sock.settimeout(1.0)
+        greet = _LineSock(sock).readline()
+    except (OSError, ConnectionError):
+        return {}
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+    if not greet.upper().startswith("PJLINK"):
+        return {}
+    found = {"pjlink": True, "name": ""}
+    if greet.split()[1:2] == ["0"]:
+        res = pjlink_check(ip, PJLINK_PORT, "", 1500, {})
+        info = res.get("info") or {}
+        label = " ".join(x for x in (info.get("maker", ""), info.get("model", "")) if x).strip()
+        found["name"] = info.get("pj_name") or label
+    return found
+
+
+# --------------------------------------------------------------------------- #
+#  Monitor state
+# --------------------------------------------------------------------------- #
+
+def now_ts():
+    return time.time()
+
+
+def safe_print(*args):
+    """print() that never crashes on consoles that can't show some characters."""
+    text = " ".join(str(a) for a in args)
+    try:
+        print(text, flush=True)
+    except (UnicodeEncodeError, OSError, ValueError):
+        try:
+            enc = getattr(sys.stdout, "encoding", None) or "ascii"
+            print(text.encode(enc, "replace").decode(enc, "replace"), flush=True)
+        except Exception:
+            pass
+
+
+def fmt_ts(ts):
+    return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def fmt_duration(seconds):
+    seconds = int(max(0, seconds))
+    h, rem = divmod(seconds, 3600)
+    m, s = divmod(rem, 60)
+    if h:
+        return "%dh %02dm %02ds" % (h, m, s)
+    if m:
+        return "%dm %02ds" % (m, s)
+    return "%ds" % s
+
+
+# Home-screen app icons (phone: Share > Add to Home Screen)
+ICONS_B64 = {
+    180: (
+        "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"
+        "FsPBan/9PynJZohwCND2AAAAAElFTkSuQmCC"
+    ),
+    192: (
+        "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"
+        "QmCC"
+    ),
+    512: (
+        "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"
+    ),
+}
+
+
+def web_manifest(show_name):
+    return json.dumps({
+        "name": show_name or APP_NAME, "short_name": "Show Monitor", "start_url": "/", "scope": "/",
+        "display": "standalone", "orientation": "any", "background_color": "#0A0D12", "theme_color": "#0A0D12",
+        "icons": [{"src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+                  {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"}],
+    })
+
+
+def load_dashboard():
+    """Return (html_bytes, source). A dashboard.html next to the program wins (for
+    customising); otherwise the built-in copy is used, so a missing/blocked file
+    can never stop the dashboard from opening."""
+    seen = []
+    for folder in (BASE_DIR, RES_DIR, os.path.dirname(os.path.abspath(sys.argv[0] or ".")), os.getcwd()):
+        path = os.path.join(folder, DASHBOARD_FILE)
+        if path in seen:
+            continue
+        seen.append(path)
+        try:
+            with open(path, "rb") as fh:
+                data = fh.read()
+            if b"/api/state" in data:  # sanity check it's really our page
+                return data, path
+        except OSError:
+            continue
+    if DASHBOARD_B64:
+        import base64
+        import gzip
+        return gzip.decompress(base64.b64decode(DASHBOARD_B64)), "built-in"
+    return None, "missing (looked in: %s)" % "; ".join(seen)
+
+
+class ValidationError(Exception):
+    pass
+
+
+def clean_device(data, existing=None):
+    """Validate and normalise a device dict coming from the UI / CSV."""
+    dev = dict(existing or {})
+    if "name" in data or not existing:
+        name = str(data.get("name") or "").strip()
+        if not name:
+            raise ValidationError("Device name is required.")
+        dev["name"] = name[:80]
+    if "host" in data or not existing:
+        host = str(data.get("host") or "").strip()
+        if not host or " " in host or len(host) > 253:
+            raise ValidationError("Enter a valid IP address or hostname.")
+        dev["host"] = host
+    if "group" in data or not existing:
+        dev["group"] = (str(data.get("group") or "").strip() or "Other")[:40]
+    if "check" in data or not existing:
+        check = str(data.get("check") or "ping").strip().lower()
+        if check not in CHECK_TYPES:
+            raise ValidationError("Unknown check type: %s" % check)
+        dev["check"] = check
+    if "port" in data or not existing:
+        port = data.get("port")
+        if port in (None, ""):
+            dev["port"] = None
+        else:
+            try:
+                port = int(port)
+            except (TypeError, ValueError):
+                raise ValidationError("Port must be a number.")
+            if not 1 <= port <= 65535:
+                raise ValidationError("Port must be between 1 and 65535.")
+            dev["port"] = port
+    if dev.get("check") in ("tcp", "command") and not dev.get("port"):
+        raise ValidationError("This check needs a port number.")
+    for key, limit in (("command", 300), ("expect", 200), ("path", 300)):
+        if key in data or not existing:
+            dev[key] = str(data.get(key) or "")[:limit]
+        dev.setdefault(key, "")
+    if data.get("clear_password"):
+        dev["password"] = ""
+    elif data.get("password") not in (None, ""):
+        dev["password"] = str(data.get("password"))[:64]
+    dev.setdefault("password", "")
+    if "signal_alarm" in data or not existing:
+        dev["signal_alarm"] = bool(data.get("signal_alarm", True))
+    if dev.get("check") == "command" and not (dev.get("command") or dev.get("expect")):
+        raise ValidationError("Enter the command to send and/or the reply to expect.")
+    # --- power control ---
+    if "mac" in data or not existing:
+        raw_mac = str(data.get("mac") or "").strip()
+        mac = re.sub(r"[^0-9A-Fa-f]", "", raw_mac)
+        if raw_mac and (len(mac) != 12 or re.search(r"[^0-9A-Fa-f:.\- ]", raw_mac)):
+            raise ValidationError("MAC address should look like AA:BB:CC:DD:EE:FF.")
+        dev["mac"] = ":".join(mac[i:i + 2] for i in range(0, 12, 2)).upper() if mac else ""
+    dev.setdefault("mac", "")
+    if "power_method" in data or not existing:
+        method = str(data.get("power_method") or "").strip().lower()
+        if not method:
+            method = "pjlink" if dev.get("check") == "pjlink" else "none"
+        if method not in POWER_METHODS:
+            raise ValidationError("Unknown power method: %s" % method)
+        dev["power_method"] = method
+    dev.setdefault("power_method", "none")
+    for key in ("power_on", "power_off"):
+        if key in data or not existing:
+            dev[key] = str(data.get(key) or "")[:300]
+        dev.setdefault(key, "")
+    if "power_port" in data or not existing:
+        pp = data.get("power_port")
+        if pp in (None, ""):
+            dev["power_port"] = None
+        else:
+            try:
+                pp = int(pp)
+            except (TypeError, ValueError):
+                raise ValidationError("Power port must be a number.")
+            if not 1 <= pp <= 65535:
+                raise ValidationError("Power port must be between 1 and 65535.")
+            dev["power_port"] = pp
+    dev.setdefault("power_port", None)
+    if "power_expect" in data or not existing:
+        dev["power_expect"] = "off" if str(data.get("power_expect") or "").lower() == "off" else "on"
+    dev.setdefault("power_expect", "on")
+    # --- control buttons (inputs / routes / presets) ---
+    if "buttons" in data or not existing:
+        buttons = []
+        for b in (data.get("buttons") or [])[:24]:
+            if not isinstance(b, dict):
+                continue
+            label = str(b.get("label") or "").strip()[:30]
+            command = str(b.get("command") or "")[:300]
+            if label and command:
+                buttons.append({"label": label, "command": command})
+        dev["buttons"] = buttons
+    dev.setdefault("buttons", [])
+    if "buttons_via" in data or not existing:
+        via = str(data.get("buttons_via") or "tcp").lower()
+        dev["buttons_via"] = via if via in ("tcp", "http") else "tcp"
+    dev.setdefault("buttons_via", "tcp")
+    if "buttons_port" in data or not existing:
+        bp = data.get("buttons_port")
+        if bp in (None, ""):
+            dev["buttons_port"] = None
+        else:
+            try:
+                bp = int(bp)
+            except (TypeError, ValueError):
+                raise ValidationError("Button port must be a number.")
+            if not 1 <= bp <= 65535:
+                raise ValidationError("Button port must be between 1 and 65535.")
+            dev["buttons_port"] = bp
+    dev.setdefault("buttons_port", None)
+    # --- Windows login for remote shutdown (an admin account of THAT PC) ---
+    if "shutdown_user" in data or not existing:
+        dev["shutdown_user"] = str(data.get("shutdown_user") or "").strip()[:80]
+    dev.setdefault("shutdown_user", "")
+    if data.get("clear_shutdown_password"):
+        dev["shutdown_password"] = ""
+    elif data.get("shutdown_password") not in (None, ""):
+        dev["shutdown_password"] = str(data.get("shutdown_password"))[:128]
+    dev.setdefault("shutdown_password", "")
+    # --- camera view ---
+    if "cam_mode" in data or not existing:
+        mode = str(data.get("cam_mode") or "none").lower()
+        if mode not in CAM_MODES:
+            raise ValidationError("Unknown camera source: %s" % mode)
+        dev["cam_mode"] = mode
+    dev.setdefault("cam_mode", "none")
+    if "cam_url" in data or not existing:
+        dev["cam_url"] = str(data.get("cam_url") or "").strip()[:500]
+    dev.setdefault("cam_url", "")
+    if "cam_url_sd" in data or not existing:       # the camera's light sub stream: live SD + small pictures (optional)
+        dev["cam_url_sd"] = str(data.get("cam_url_sd") or "").strip()[:500]
+    dev.setdefault("cam_url_sd", "")
+    if "cam_user" in data or not existing:
+        dev["cam_user"] = str(data.get("cam_user") or "").strip()[:80]
+    dev.setdefault("cam_user", "")
+    if data.get("clear_cam_password"):
+        dev["cam_password"] = ""
+    elif data.get("cam_password") not in (None, ""):
+        dev["cam_password"] = str(data.get("cam_password"))[:128]
+    dev.setdefault("cam_password", "")
+    if "cam_fps" in data or not existing:
+        try:
+            dev["cam_fps"] = max(1, min(25, int(data.get("cam_fps") or 5)))
+        except (TypeError, ValueError):
+            dev["cam_fps"] = 5
+    dev.setdefault("cam_fps", 5)
+    m = re.match(r"^([a-zA-Z][\w+.-]*://)([^/@]+)@(.*)$", dev["cam_url"])
+    if m:   # user:password@ inside the URL -> keep them in the login fields so viewers never see them
+        from urllib.parse import unquote
+        user, _, pw = m.group(2).partition(":")
+        dev["cam_url"] = m.group(1) + m.group(3)
+        dev["cam_user"] = unquote(user)[:80]
+        if pw:
+            dev["cam_password"] = unquote(pw)[:128]
+    m = re.match(r"^([a-zA-Z][\w+.-]*://)([^/@]+)@(.*)$", dev["cam_url_sd"])
+    if m:   # same for the sub stream (the camera has one login)
+        from urllib.parse import unquote
+        user, _, pw = m.group(2).partition(":")
+        dev["cam_url_sd"] = m.group(1) + m.group(3)
+        if not dev["cam_user"]:
+            dev["cam_user"] = unquote(user)[:80]
+            if pw:
+                dev["cam_password"] = unquote(pw)[:128]
+    if dev["cam_mode"] not in ("none", "ndi") and not dev["cam_url"]:
+        raise ValidationError("Enter the camera's snapshot / stream URL (or set the camera source to None).")
+    # --- PTZ control (uses the camera username / password above for HTTP and ONVIF) ---
+    if "ptz_proto" in data or not existing:
+        proto = str(data.get("ptz_proto") or "none").lower()
+        if proto not in PTZ_PROTOCOLS:
+            raise ValidationError("Unknown PTZ control: %s" % proto)
+        dev["ptz_proto"] = proto
+    dev.setdefault("ptz_proto", "none")
+    if "ptz_port" in data or not existing:
+        pp = data.get("ptz_port")
+        if pp in (None, ""):
+            dev["ptz_port"] = None
+        else:
+            try:
+                pp = int(pp)
+            except (TypeError, ValueError):
+                raise ValidationError("PTZ port must be a number.")
+            if not 1 <= pp <= 65535:
+                raise ValidationError("PTZ port must be between 1 and 65535.")
+            dev["ptz_port"] = pp
+    dev.setdefault("ptz_port", None)
+    if "ptz_presets" in data or not existing:
+        presets, seen = [], set()
+        raw = data.get("ptz_presets") or []
+        if isinstance(raw, str):     # "1 Stage wide" per line (typed in the form, or "1 Wide; 2 Lectern" in CSV)
+            lines, raw = [l for l in re.split(r"[\n;|]", raw) if l.strip()], []
+            for line in lines:
+                m = re.match(r"^\s*(\d{1,3})(?:\s*[:=,.)\-]\s*|\s+|$)(.*?)\s*$", line)
+                if not m:
+                    raise ValidationError("Preset lines start with the preset number, e.g. 1 Stage wide (not \"%s\")" % line.strip()[:30])
+                raw.append({"num": m.group(1), "label": m.group(2)})
+        for p in raw[:32]:
+            if not isinstance(p, dict):
+                continue
+            try:
+                num = int(p.get("num"))
+            except (TypeError, ValueError):
+                raise ValidationError("Preset lines start with the preset number, e.g. 1 Stage wide")
+            if not 0 <= num <= PTZ_MAX_PRESET:
+                raise ValidationError("Preset numbers go from 0 to %d." % PTZ_MAX_PRESET)
+            if num in seen:
+                raise ValidationError("Preset %d is in the list twice." % num)
+            seen.add(num)
+            presets.append({"num": num, "label": str(p.get("label") or "").strip()[:24]})
+        dev["ptz_presets"] = presets
+    dev.setdefault("ptz_presets", [])
+    # --- audio levels (meters from the mixer) ---
+    if "audio_src" in data or not existing:
+        src = str(data.get("audio_src") or "none").lower()
+        if src not in AUDIO_SOURCES:
+            raise ValidationError("Unknown audio source: %s" % src)
+        dev["audio_src"] = src
+    dev.setdefault("audio_src", "none")
+    if "audio_host" in data or not existing:     # the mixer's IP if it isn't this device (e.g. a Dante box showing desk channels)
+        ah = str(data.get("audio_host") or "").strip()
+        if ah == dev.get("host") or ah == str(data.get("host") or "").strip():
+            ah = ""
+        if " " in ah or len(ah) > 253:
+            raise ValidationError("Enter the mixer's IP address (or leave it empty when this device is the mixer).")
+        dev["audio_host"] = ah
+    dev.setdefault("audio_host", "")
+    if "audio_port" in data or not existing:
+        ap = data.get("audio_port")
+        if ap in (None, ""):
+            dev["audio_port"] = None
+        else:
+            try:
+                ap = int(ap)
+            except (TypeError, ValueError):
+                raise ValidationError("Audio port must be a number.")
+            if not 1 <= ap <= 65535:
+                raise ValidationError("Audio port must be between 1 and 65535.")
+            dev["audio_port"] = ap
+    dev.setdefault("audio_port", None)
+    if "audio_points" in data or not existing:
+        dev["audio_points"] = parse_audio_points(data.get("audio_points") or [])
+    dev.setdefault("audio_points", [])
+    for key, default, lo, hi, kind in (("audio_silence_db", -60.0, -128.0, 0.0, float), ("audio_silence_s", 10, 2, 3600, int),
+                                       ("audio_loud_db", -3.0, -60.0, 10.0, float), ("audio_loud_s", 3, 1, 600, int)):
+        if key in data or not existing:
+            v = data.get(key, default)
+            if key == "audio_loud_db" and v in (None, ""):
+                dev[key] = None                  # blank = no "too loud" warning
+                continue
+            try:
+                dev[key] = max(lo, min(hi, kind(float(v if v not in (None, "") else default))))
+            except (TypeError, ValueError):
+                raise ValidationError("Audio levels and times must be numbers.")
+        dev.setdefault(key, default)
+    if "audio_hours" in data or not existing:
+        hours = str(data.get("audio_hours") or "").strip()[:120]
+        parse_audio_hours(hours)
+        dev["audio_hours"] = hours
+    dev.setdefault("audio_hours", "")
+    if "audio_notify" in data or not existing:     # NO AUDIO is never an alarm to acknowledge; this only sends it out
+        dev["audio_notify"] = bool(data.get("audio_notify", False))
+    dev.setdefault("audio_notify", False)
+    dev.pop("audio_alarm", None)
+    if "snmp" in data or not existing:           # network switch: read its ports over SNMP v2c (read-only)
+        dev["snmp"] = "v2c" if str(data.get("snmp") or "off").lower() in ("v2c", "on", "yes", "true", "1") else "off"
+    dev.setdefault("snmp", "off")
+    if data.get("clear_snmp_community"):
+        dev["snmp_community"] = ""
+    elif data.get("snmp_community") not in (None, ""):
+        dev["snmp_community"] = str(data.get("snmp_community"))[:64]
+    dev.setdefault("snmp_community", "")
+    if "snmp_port" in data or not existing:
+        sp = data.get("snmp_port")
+        if sp in (None, ""):
+            dev["snmp_port"] = None
+        else:
+            try:
+                sp = int(sp)
+            except (TypeError, ValueError):
+                raise ValidationError("SNMP port must be a number.")
+            if not 1 <= sp <= 65535:
+                raise ValidationError("SNMP port must be between 1 and 65535.")
+            dev["snmp_port"] = sp
+    dev.setdefault("snmp_port", None)
+    if "matrix" in data or not existing:           # video matrix: routing panel + presets
+        mx = str(data.get("matrix") or "none").lower()
+        if mx not in MATRIX_MODELS and mx != "none":
+            raise ValidationError("Unknown matrix model.")
+        dev["matrix"] = mx
+    dev.setdefault("matrix", "none")
+    for key, what, hi in (("matrix_port", "Matrix port", 65535), ("matrix_inputs", "Number of inputs", MATRIX_MAX),
+                          ("matrix_outputs", "Number of outputs", MATRIX_MAX)):
+        if key in data or not existing:
+            v = data.get(key)
+            if v in (None, "", 0, "0"):
+                dev[key] = None
+            else:
+                try:
+                    v = int(v)
+                except (TypeError, ValueError):
+                    raise ValidationError("%s must be a number." % what)
+                if not 1 <= v <= hi:
+                    raise ValidationError("%s must be between 1 and %d." % (what, hi))
+                dev[key] = v
+        dev.setdefault(key, None)
+    if "matrix_route_cmd" in data or not existing:
+        dev["matrix_route_cmd"] = str(data.get("matrix_route_cmd") or "").strip()[:200]
+    dev.setdefault("matrix_route_cmd", "")
+    if "matrix_via" in data or not existing:
+        dev["matrix_via"] = "http" if str(data.get("matrix_via") or "").lower() == "http" else "tcp"
+    dev.setdefault("matrix_via", "tcp")
+    if data.get("clear_matrix_password"):          # Extron telnet password (secret: has_matrix_password, never exported)
+        dev["matrix_password"] = ""
+    elif data.get("matrix_password") not in (None, ""):
+        dev["matrix_password"] = str(data.get("matrix_password"))[:64]
+    dev.setdefault("matrix_password", "")
+    if dev["matrix"] == "custom" and not dev["matrix_route_cmd"] and ("matrix" in data or "matrix_route_cmd" in data):
+        raise ValidationError("Write the route command, e.g. {in}*{out}! ({in} / {out} = the numbers).")
+    for key in ("matrix_in_names", "matrix_out_names"):
+        if key in data or not existing:
+            dev[key] = parse_matrix_names(data.get(key))
+        dev.setdefault(key, {})
+    if "matrix_presets" in data and isinstance(data.get("matrix_presets"), list):
+        presets = []
+        for p in data["matrix_presets"][:20]:
+            if isinstance(p, dict) and str(p.get("name") or "").strip() and isinstance(p.get("routes"), dict):
+                routes = {}
+                for o, i in p["routes"].items():
+                    try:
+                        if 1 <= int(o) <= MATRIX_MAX and 1 <= int(i) <= MATRIX_MAX:
+                            routes[str(int(o))] = int(i)
+                    except (TypeError, ValueError):
+                        pass
+                presets.append({"name": str(p["name"]).strip()[:40], "routes": routes})
+        dev["matrix_presets"] = presets
+    dev.setdefault("matrix_presets", [])
+    if "matrix_expect" in data:
+        dev["matrix_expect"] = str(data.get("matrix_expect") or "")[:40]
+    dev.setdefault("matrix_expect", "")
+    if "stats" in data or not existing:
+        dev["stats"] = "off" if str(data.get("stats") or "auto").lower() == "off" else "auto"
+    dev.setdefault("stats", "auto")
+    if "stats_port" in data or not existing:
+        sp = data.get("stats_port")
+        if sp in (None, ""):
+            dev["stats_port"] = None
+        else:
+            try:
+                sp = int(sp)
+            except (TypeError, ValueError):
+                raise ValidationError("Agent port must be a number.")
+            if not 1 <= sp <= 65535:
+                raise ValidationError("Agent port must be between 1 and 65535.")
+            dev["stats_port"] = sp
+    dev.setdefault("stats_port", None)
+    if "watch_procs" in data or not existing:      # programs that must be running (names as the agent lists them)
+        raw = data.get("watch_procs") or []
+        if isinstance(raw, str):
+            raw = re.split(r"[\n;,]", raw)
+        procs, seen = [], set()
+        for p in raw[:20]:
+            p = str(p or "").strip()[:80]
+            if p and proc_key(p) not in seen:
+                seen.add(proc_key(p))
+                procs.append(p)
+        dev["watch_procs"] = procs
+    dev.setdefault("watch_procs", [])
+    if "watch_displays" in data or not existing:
+        try:
+            dev["watch_displays"] = max(0, min(16, int(data.get("watch_displays") or 0)))
+        except (TypeError, ValueError):
+            raise ValidationError("Screens must be a number (0 = don't check).")
+    dev.setdefault("watch_displays", 0)
+    if "watch_notify" in data or not existing:
+        dev["watch_notify"] = bool(data.get("watch_notify", True))
+    dev.setdefault("watch_notify", True)
+    if dev["audio_src"] != "none" and not dev["audio_points"]:
+        raise ValidationError("Pick at least one channel, bus or matrix to watch (or set Audio levels to None).")
+    if "notes" in data or not existing:
+        dev["notes"] = str(data.get("notes", "") or "").strip()[:200]
+    if "critical" in data or not existing:
+        dev["critical"] = bool(data.get("critical", False))
+    if "enabled" in data or not existing:
+        dev["enabled"] = bool(data.get("enabled", True))
+    dev.setdefault("id", uuid.uuid4().hex[:10])
+    return dev
+
+
+class DeviceRuntime(object):
+    """Live status for one device (not saved to disk)."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.status = "unknown"        # unknown | up | down
+        self.latency = None
+        self.history = deque(maxlen=HISTORY_LEN)
+        self.fails = 0                 # consecutive failures
+        self.since = now_ts()          # when the current status started
+        self.last_seen = None
+        self.last_check = None
+        self.checks = 0
+        self.ok = 0
+        self.acked = False
+        self.down_since = None
+        self.cache = {}                # protocol session cache (PJLink class, input names...)
+        self.info = None               # last details from a signal check
+        self.signal_text = ""
+        self.sig_state = "na"          # na | ok | bad
+        self.sig_bad = 0
+        self.sig_since = None
+        self.sig_acked = False
+        self.power_grace_until = None  # after switching on: don't alarm while it boots / warms up
+        self.down_logged = False
+        self.aud_state = "na"          # audio: na | ok | silent | loud
+        self.aud_since = None
+        self.aud_acked = False
+        self.aud_text = ""
+        self.aud_points = []
+        self.aud_live = False
+        self.aud_armed = True
+        self.aud_model = ""
+        self.stats = None              # last reading from the Show Monitor Agent on this PC
+        self.stats_at = None
+        self.stats_warn = ""
+        self.watch_state = "na"        # programs / screens: na | ok | bad
+        self.watch_items = []
+        self.watch_text = ""
+        self.watch_since = None
+        self.matrix_warn = ""          # routing differs from the expected preset
+
+
+class Monitor(object):
+    def __init__(self, config_path):
+        self.config_path = config_path
+        self.lock = threading.RLock()
+        self.show_name = APP_NAME
+        self.settings = dict(DEFAULT_SETTINGS)
+        self.devices = []              # list of device config dicts (ordered)
+        self.runtime = {}              # id -> DeviceRuntime
+        self.events = deque(maxlen=MAX_EVENTS)
+        self.ignored_ips = set()       # auto-detect: devices the user dismissed
+        self.groups = []               # ordered [{"name", "color"}] - stays even when devices are off
+        self.phone = {"pin_hash": "", "salt": "", "can_edit": False, "tokens": {}}   # phone control (PIN)
+        self.alerts = dict(ALERT_DEFAULTS)   # Telegram / email / report / watchdog
+        self.schedule = []                   # power schedule lines
+        self.updates = {"auto": True, "repo": "", "token": ""}   # self-update (repo "" = the one built in)
+        self.maint = {}                # device id -> {until, note}: maintenance / rehearsal, no alarms or alerts
+        self.net_lost = None           # {since, rounds, announced}: no device answers at all (our own network?)
+        self.net_last_ok = None
+        self.net_quiet_until = 0
+        self.current_show = ""         # file in shows/ that mirrors the open show ("" = not saved as a show yet)
+        self.notifier = None
+        self.round_done = time.time()  # when the last check round finished (the stuck guard watches it)
+        self.history = None            # History (minute samples + events on disk)
+        self.pin_fails = {}            # ip -> [failed tries, locked until]
+        self.started = now_ts()
+        self.wake = threading.Event()
+        self.stop_flag = threading.Event()
+        self.pool = ThreadPoolExecutor(max_workers=64)
+        self.load()
+
+    # ---------- persistence ----------
+    def load(self):
+        if not os.path.exists(self.config_path):
+            self.save()
+            return
+        try:
+            with open(self.config_path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError) as exc:
+            print("! Could not read %s (%s). Starting with an empty list." % (self.config_path, exc))
+            return
+        self._apply_show(data)
+        cur = str(data.get("current_show") or "")
+        self.current_show = cur if re.fullmatch(r"[\w-]+\.json", cur) else ""
+        for k, v in (data.get("maintenance") or {}).items() if isinstance(data.get("maintenance"), dict) else []:
+            try:
+                self.maint[str(k)] = {"until": float(v["until"]), "note": str(v.get("note") or "")[:80]}
+            except (TypeError, ValueError, KeyError, AttributeError):
+                pass
+        alerts = data.get("alerts") or {}
+        if isinstance(alerts, dict):
+            for key, default in ALERT_DEFAULTS.items():
+                if key in alerts:
+                    try:
+                        self.alerts[key] = type(default)(alerts[key])
+                    except (TypeError, ValueError):
+                        pass
+        try:
+            self.updates = clean_updates(data.get("updates") or {}, self.updates)
+        except ValidationError:
+            pass
+        phone = data.get("phone") or {}
+        if isinstance(phone, dict):
+            self.phone["pin_hash"] = str(phone.get("pin_hash") or "")
+            self.phone["salt"] = str(phone.get("salt") or "")
+            self.phone["can_edit"] = bool(phone.get("can_edit"))
+            tokens = phone.get("tokens") if isinstance(phone.get("tokens"), dict) else {}
+            self.phone["tokens"] = {str(k): v for k, v in tokens.items() if isinstance(v, dict)}
+
+    def _apply_show(self, data):
+        """Load the show part of a config (devices, groups, schedule, check settings, name): at start, or when a show opens.
+        Machine settings (phone PIN, alerts, updates) are not part of a show."""
+        self.show_name = str(data.get("show_name") or APP_NAME)[:80]
+        self.ignored_ips = set(str(x) for x in (data.get("ignored_ips") or []))
+        self.groups, self.devices, self.runtime = [], [], {}
+        for g in data.get("groups") or []:
+            if isinstance(g, dict) and str(g.get("name") or "").strip():
+                color = str(g.get("color") or "")
+                self.groups.append({"name": str(g["name"]).strip()[:40],
+                                    "color": color if re.fullmatch(r"#[0-9A-Fa-f]{6}", color) else ""})
+        try:
+            self.schedule = clean_schedule(data.get("schedule") or [])
+        except ValidationError:
+            self.schedule = []
+        settings = data.get("settings") or {}
+        self.settings = dict(DEFAULT_SETTINGS)
+        for key, default in DEFAULT_SETTINGS.items():
+            try:
+                self.settings[key] = type(default)(settings.get(key, default))
+            except (TypeError, ValueError):
+                self.settings[key] = default
+        self._clamp_settings()
+        skipped = 0
+        for raw in data.get("devices") or []:
+            try:
+                dev = clean_device(raw)
+                if raw.get("id"):
+                    dev["id"] = str(raw["id"])[:40]
+                self.devices.append(dev)
+                self.runtime[dev["id"]] = DeviceRuntime()
+            except (ValidationError, AttributeError, TypeError) as exc:
+                skipped += 1
+                print("! Skipped device %r: %s" % (raw.get("name") if isinstance(raw, dict) else raw, exc))
+        self._ensure_groups()
+        return skipped
+
+    # ---------- shows: one file per event in shows/, the open one kept up to date on every save ----------
+    SHOW_KEYS = ("show_name", "settings", "devices", "groups", "ignored_ips", "schedule")
+
+    def shows_dir(self):
+        return os.path.join(os.path.dirname(os.path.abspath(self.config_path)), "shows")
+
+    def _show_path(self, file):
+        if not re.fullmatch(r"[\w-]{1,60}\.json", str(file or "")):
+            raise ValidationError("Unknown show.")
+        return os.path.join(self.shows_dir(), file)
+
+    def _show_data(self):
+        self._ensure_groups()
+        return {"format": "showmonitor-show", "app_version": APP_VERSION, "saved": now_ts(),
+                "show_name": self.show_name, "settings": self.settings, "devices": self.devices, "groups": self.groups,
+                "ignored_ips": sorted(self.ignored_ips), "schedule": self.schedule}
+
+    def _write_json(self, path, data):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2, ensure_ascii=False)
+        os.replace(tmp, path)
+
+    def _read_show(self, file):
+        try:
+            with open(self._show_path(file), encoding="utf-8") as fh:
+                data = json.load(fh)
+        except OSError:
+            raise ValidationError("That show file isn't there any more.")
+        except ValueError:
+            raise ValidationError("That show file is damaged (not readable).")
+        if not isinstance(data, dict) or not isinstance(data.get("devices", []), list):
+            raise ValidationError("That file isn't a Show Monitor show.")
+        return data
+
+    def _new_show_file(self, name):
+        slug = re.sub(r"[^\w-]+", "-", name.strip().lower()).strip("-")[:50] or "show"
+        file, n = slug + ".json", 2
+        while os.path.exists(os.path.join(self.shows_dir(), file)):
+            file, n = "%s-%d.json" % (slug, n), n + 1
+        return file
+
+    def list_shows(self):
+        out = []
+        try:
+            names = [f for f in os.listdir(self.shows_dir()) if re.fullmatch(r"[\w-]{1,60}\.json", f)]
+        except OSError:
+            names = []
+        for f in names:
+            try:
+                with open(os.path.join(self.shows_dir(), f), encoding="utf-8") as fh:
+                    data = json.load(fh)
+                out.append({"file": f, "name": str(data.get("show_name") or f[:-5]), "devices": len(data.get("devices") or []),
+                            "groups": len(data.get("groups") or []), "saved": data.get("saved"), "current": f == self.current_show})
+            except (OSError, ValueError, AttributeError):
+                out.append({"file": f, "name": f[:-5] + " (damaged)", "devices": 0, "groups": 0, "saved": None,
+                            "current": f == self.current_show, "damaged": True})
+        return sorted(out, key=lambda s: (not s["current"], -(s["saved"] or 0)))
+
+    def _name_taken(self, name, except_file=None):
+        return any(s["name"].strip().lower() == name.strip().lower() and s["file"] != except_file for s in self.list_shows())
+
+    def _free_name(self, name, mark):
+        if not self._name_taken(name):
+            return name
+        n = 1
+        while True:
+            cand = "%s (%s%s)" % (name, mark, "" if n == 1 else " %d" % n)
+            if not self._name_taken(cand):
+                return cand
+            n += 1
+
+    def save_show_as(self, name):
+        name = str(name or "").strip()[:80]
+        if not name:
+            raise ValidationError("Give the show a name.")
+        if self._name_taken(name):
+            raise ValidationError("There's already a show called \"%s\". Pick another name." % name)
+        with self.lock:
+            self.show_name = name
+            self.current_show = self._new_show_file(name)
+            self.save()
+            self.add_event("INFO", None, "show saved as \"%s\"" % name)
+        return self.current_show
+
+    def open_show(self, file):
+        data = self._read_show(file)
+        with self.lock:
+            if not self.current_show and self.devices:      # never lose a list that wasn't saved as a show
+                self.current_show = self._new_show_file(self.show_name or "Show")
+                self.save()
+            skipped = self._apply_show(data)
+            self.current_show = file
+            self.save()
+            self.add_event("INFO", None, "show opened: \"%s\" (%d devices)" % (self.show_name, len(self.devices)) +
+                           (" - %d device(s) skipped (damaged)" % skipped if skipped else ""))
+        self.wake.set()
+        return {"name": self.show_name, "devices": len(self.devices), "skipped": skipped}
+
+    def new_show(self, name, source=""):
+        name = str(name or "").strip()[:80]
+        if not name:
+            raise ValidationError("Give the new show a name.")
+        if self._name_taken(name):
+            raise ValidationError("There's already a show called \"%s\". Pick another name." % name)
+        if source:
+            data = self._read_show(source)
+        else:
+            data = {"devices": [], "groups": [], "schedule": [], "settings": dict(self.settings)}
+        data = dict(data, show_name=name, saved=now_ts(), format="showmonitor-show")
+        file = self._new_show_file(name)
+        self._write_json(os.path.join(self.shows_dir(), file), data)
+        return self.open_show(file)
+
+    def delete_show(self, file):
+        path = self._show_path(file)
+        if file == self.current_show:
+            raise ValidationError("That show is open. Open another show first, then delete this one.")
+        try:
+            os.remove(path)
+        except OSError:
+            raise ValidationError("Couldn't delete that show file.")
+
+    def rename_show(self, file, name):
+        name = str(name or "").strip()[:80]
+        if not name:
+            raise ValidationError("Give the show a name.")
+        if self._name_taken(name, except_file=file):
+            raise ValidationError("There's already a show called \"%s\". Pick another name." % name)
+        with self.lock:
+            if file == self.current_show:
+                self.show_name = name
+                self.save()
+                return
+            data = self._read_show(file)
+            data["show_name"] = name
+            self._write_json(self._show_path(file), data)
+
+    def export_show(self, file=None):
+        """A show as a file to download: passwords left out (they never go to a browser)."""
+        with self.lock:
+            data = self._read_show(file) if file and file != self.current_show else self._show_data()
+            data = json.loads(json.dumps(data))
+        for d in data.get("devices") or []:
+            for key in ("password", "shutdown_password", "cam_password", "snmp_community", "matrix_password"):
+                d.pop(key, None)
+        data["exported"] = now_ts()
+        data["note"] = "Passwords are not included: enter them again after importing."
+        return data
+
+    def import_show(self, data, name=""):
+        if not isinstance(data, dict) or not isinstance(data.get("devices"), list):
+            raise ValidationError("That file isn't a Show Monitor show (export one from the Shows window).")
+        good, bad = [], 0
+        for raw in data["devices"][:2000]:
+            try:
+                dev = clean_device(raw)
+                if isinstance(raw, dict) and raw.get("id"):
+                    dev["id"] = str(raw["id"])[:40]
+                good.append(dev)
+            except (ValidationError, AttributeError, TypeError):
+                bad += 1
+        name = self._free_name(str(name or data.get("show_name") or "Imported show").strip()[:70], "imported")
+        clean = {k: data.get(k) for k in self.SHOW_KEYS if k in data}
+        clean.update(devices=good, show_name=name, saved=now_ts(), format="showmonitor-show")
+        file = self._new_show_file(name)
+        self._write_json(os.path.join(self.shows_dir(), file), clean)
+        return {"file": file, "name": name, "devices": len(good), "skipped": bad}
+
+    def _ensure_groups(self):
+        """Every group used by a device exists in the ordered list and has a colour."""
+        names = [g["name"] for g in self.groups]
+        for d in self.devices:
+            if d["group"] not in names:
+                self.groups.append({"name": d["group"], "color": ""})
+                names.append(d["group"])
+        used = set(g["color"] for g in self.groups if g["color"])
+        for g in self.groups:
+            if not g["color"]:
+                free = [c for c in GROUP_COLORS if c not in used] or GROUP_COLORS
+                g["color"] = free[0]
+                used.add(g["color"])
+
+    def set_groups(self, items):
+        """Order, colours and renames from the Settings > Groups editor."""
+        with self.lock:
+            new, seen = [], set()
+            for it in items or []:
+                if not isinstance(it, dict):
+                    continue
+                name = str(it.get("name") or "").strip()[:40]
+                if not name or name.lower() in seen:
+                    continue
+                seen.add(name.lower())
+                old = str(it.get("old") or "").strip()
+                if old and old != name:
+                    for d in self.devices:
+                        if d["group"] == old:
+                            d["group"] = name
+                color = str(it.get("color") or "")
+                new.append({"name": name, "color": color if re.fullmatch(r"#[0-9A-Fa-f]{6}", color) else ""})
+            self.groups = new
+            self.save()
+
+    def move_device(self, dev_id, group=None, before_id=None):
+        """Drag and drop: move a device to a group and position."""
+        with self.lock:
+            dev = self._find(dev_id)
+            if dev is None:
+                raise KeyError(dev_id)
+            if group:
+                dev["group"] = str(group).strip()[:40] or dev["group"]
+            self.devices.remove(dev)
+            idx = None
+            if before_id:
+                for i, d in enumerate(self.devices):
+                    if d["id"] == before_id:
+                        idx = i
+                        break
+            if idx is None:
+                last = [i for i, d in enumerate(self.devices) if d["group"] == dev["group"]]
+                idx = (last[-1] + 1) if last else len(self.devices)
+            self.devices.insert(idx, dev)
+            self.save()
+
+    def power(self, dev_id, on):
+        """Switch a device on/off (PJLink, Wake-on-LAN/shutdown, command, URL) or just mark it."""
+        with self.lock:
+            dev = self._find(dev_id)
+            if dev is None:
+                raise KeyError(dev_id)
+            dev = dict(dev)
+        try:
+            ok, msg = run_power_action(dev, on)
+        except Exception as exc:
+            ok, msg = False, str(exc)
+        with self.lock:
+            real = self._find(dev_id)
+            if real is None:
+                raise KeyError(dev_id)
+            rt = self.runtime.setdefault(dev_id, DeviceRuntime())
+            if ok:
+                real["power_expect"] = "on" if on else "off"
+                rt.power_grace_until = (now_ts() + POWER_GRACE.get(real.get("power_method") or "none", 60)) if on else None
+                rt.acked = False
+                self.save()
+                self.add_event("INFO", real, ("switched on" if on else "switched off") + (" - " + msg if msg else ""))
+            else:
+                self.add_event("INFO", real, "switch %s failed - %s" % ("on" if on else "off", msg))
+        self.wake.set()
+        return ok, msg
+
+    def _pjlink_target(self, dev_id):
+        with self.lock:
+            dev = self._find(dev_id)
+            if dev is None:
+                raise KeyError(dev_id)
+            if dev["check"] != "pjlink" and dev.get("power_method") != "pjlink":
+                raise ValidationError("Input switching and video mute work with PJLink projectors / displays.")
+            rt = self.runtime.setdefault(dev_id, DeviceRuntime())
+            port = dev.get("port") if dev["check"] == "pjlink" and dev.get("port") else PJLINK_PORT
+            return dict(dev), rt, port
+
+    def set_input(self, dev_id, code):
+        code = str(code or "").strip().upper()
+        if not re.fullmatch(r"[1-9][1-9A-Z]", code):
+            raise ValidationError("Unknown input.")
+        dev, rt, port = self._pjlink_target(dev_id)
+        cls2 = str(rt.cache.get("class", "1")).startswith("2") or not code.isdigit()
+        label = (rt.cache.get("input_names") or {}).get(code) or "%s %s" % (PJLINK_INPUT_TYPES.get(code[:1], "Input"), code[1:])
+        ok, msg = pjlink_command(dev["host"], port, dev.get("password", ""), ("%2INPT " if cls2 else "%1INPT ") + code)
+        with self.lock:
+            real = self._find(dev_id) or dev
+            if ok:
+                self.add_event("INFO", real, "input switched to %s" % label)
+                rt.cache["cmd_input"] = (code, time.time())   # so the change isn't logged twice
+                rt.last_check = None          # read the new input straight away
+            else:
+                self.add_event("INFO", real, "input switch to %s failed - %s" % (label, msg))
+        self.wake.set()
+        return ok, ("Switched to %s" % label) if ok else msg
+
+    def set_mute(self, dev_id, on):
+        dev, rt, port = self._pjlink_target(dev_id)
+        ok, msg = pjlink_command(dev["host"], port, dev.get("password", ""), "%1AVMT " + ("11" if on else "10"))
+        with self.lock:
+            real = self._find(dev_id) or dev
+            self.add_event("INFO", real, ("video muted" if on else "video unmuted") if ok else "video mute failed - %s" % msg)
+            if ok:
+                rt.last_check = None
+        self.wake.set()
+        return ok, ("Video muted" if on else "Video back") if ok else msg
+
+    def press_button(self, dev_id, index):
+        with self.lock:
+            dev = self._find(dev_id)
+            if dev is None:
+                raise KeyError(dev_id)
+            dev = dict(dev)
+        buttons = dev.get("buttons") or []
+        try:
+            button = buttons[int(index)]
+        except (ValueError, TypeError, IndexError):
+            raise ValidationError("Unknown button.")
+        port = dev.get("buttons_port") or dev.get("port")
+        if dev.get("buttons_via") == "http":
+            ok, msg = http_request(dev["host"], port, button["command"])
+        else:
+            ok, msg = tcp_send(dev["host"], port, button["command"])
+        with self.lock:
+            real = self._find(dev_id) or dev
+            self.add_event("INFO", real, ("\"%s\" sent" % button["label"]) + (" - " + re.sub(r"^sent, ", "", msg) if ok and msg != "sent" else "")
+                           if ok else "\"%s\" failed - %s" % (button["label"], msg))
+            rt = self.runtime.get(dev_id)
+            if rt and ok:
+                rt.last_check = None          # signal checks re-read right away
+        self.wake.set()
+        return ok, ("%s: %s" % (button["label"], msg)) if ok else msg
+
+    def bulk_power(self, ids, on):
+        from concurrent.futures import ThreadPoolExecutor as _TPE
+        ids = [str(i) for i in ids][:200]
+        results = {}
+        with _TPE(max_workers=16) as ex:
+            futures = {i: ex.submit(self.power, i, on) for i in ids}
+            for i, fut in futures.items():
+                try:
+                    ok, msg = fut.result()
+                except KeyError:
+                    ok, msg = False, "device not found"
+                results[i] = {"ok": ok, "message": msg}
+        return results
+
+    # ---------- phone control (PIN) ----------
+    @staticmethod
+    def _pin_hash(salt, pin):
+        return hashlib.pbkdf2_hmac("sha256", pin.encode("utf-8"), salt.encode("utf-8"), 60000).hex()
+
+    def phone_settings(self, data):
+        with self.lock:
+            if "pin" in data and data["pin"] is not None:
+                pin = str(data["pin"]).strip()
+                if pin and not re.fullmatch(r"\d{4,8}", pin):
+                    raise ValidationError("The phone PIN must be 4 to 8 digits.")
+                if pin:
+                    self.phone["salt"] = uuid.uuid4().hex
+                    self.phone["pin_hash"] = self._pin_hash(self.phone["salt"], pin)
+                else:
+                    self.phone["salt"] = self.phone["pin_hash"] = ""
+                self.phone["tokens"] = {}          # a new PIN signs every phone out
+            if "can_edit" in data:
+                self.phone["can_edit"] = bool(data["can_edit"])
+            if data.get("signout_all"):
+                self.phone["tokens"] = {}
+        self.save()
+
+    def phone_login(self, pin, ip, ua):
+        """-> (token, "") or (None, reason). 5 wrong PINs lock that phone out for a minute."""
+        now = time.time()
+        with self.lock:
+            if not self.phone["pin_hash"]:
+                return None, "No phone PIN is set. Set one on the show laptop: Settings > Phone control."
+            fails, until = self.pin_fails.get(ip, [0, 0.0])
+            if until > now:
+                return None, "Too many wrong PINs. Try again in %d s." % int(until - now + 1)
+            salt, want = self.phone["salt"], self.phone["pin_hash"]
+        import hmac
+        if not hmac.compare_digest(self._pin_hash(salt, str(pin or "").strip()), want):
+            with self.lock:
+                fails += 1
+                self.pin_fails[ip] = [fails, now + (60 if fails >= 5 else 0) * (1 if fails < 8 else 5)]
+            return None, "Wrong PIN." + (" Locked for a minute." if fails >= 5 else "")
+        token = uuid.uuid4().hex + uuid.uuid4().hex
+        with self.lock:
+            self.pin_fails.pop(ip, None)
+            tokens = self.phone["tokens"]
+            tokens[hashlib.sha256(token.encode()).hexdigest()] = {"ip": ip, "device": describe_user_agent(ua)[0] or "browser", "at": now_ts()}
+            while len(tokens) > 30:                 # keep the 30 newest phones
+                tokens.pop(min(tokens, key=lambda k: tokens[k].get("at", 0)))
+        self.save()
+        return token, ""
+
+    def phone_check(self, token):
+        if not token or len(token) > 100:
+            return False
+        with self.lock:
+            return bool(self.phone["pin_hash"]) and hashlib.sha256(token.encode()).hexdigest() in self.phone["tokens"]
+
+    def phone_logout(self, token):
+        with self.lock:
+            found = self.phone["tokens"].pop(hashlib.sha256((token or "").encode()).hexdigest(), None)
+        if found:
+            self.save()
+
+    def save(self):
+        with self.lock:
+            self._ensure_groups()
+            data = {
+                "show_name": self.show_name,
+                "settings": self.settings,
+                "devices": self.devices,
+                "ignored_ips": sorted(self.ignored_ips),
+                "groups": self.groups,
+                "phone": self.phone,
+                "alerts": self.alerts,
+                "schedule": self.schedule,
+                "updates": self.updates,
+                "current_show": self.current_show,
+                "maintenance": self.maint,
+            }
+            tmp = self.config_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, indent=2, ensure_ascii=False)
+            os.replace(tmp, self.config_path)
+            if self.current_show:          # the open show's file follows every change
+                try:
+                    self._write_json(self._show_path(self.current_show), self._show_data())
+                except (OSError, ValidationError) as exc:
+                    safe_print("! Couldn't save the show file %s (%s)" % (self.current_show, exc))
+
+    def _clamp_settings(self):
+        s = self.settings
+        s["interval"] = min(60.0, max(0.5, float(s["interval"])))
+        s["timeout_ms"] = min(10000, max(100, int(s["timeout_ms"])))
+        s["fail_threshold"] = min(20, max(1, int(s["fail_threshold"])))
+        s["warn_latency_ms"] = min(10000, max(1, int(s["warn_latency_ms"])))
+        s["watch_new"] = bool(s.get("watch_new", True))
+        s["watch_minutes"] = min(60, max(1, int(s.get("watch_minutes", 5))))
+        s["problems_first"] = bool(s.get("problems_first", False))
+        s["hot_c"] = min(110, max(40, int(s.get("hot_c", 85))))
+        s["busy_pct"] = min(100, max(30, int(s.get("busy_pct", 95))))
+
+    # ---------- events ----------
+    def add_event(self, kind, dev, detail=""):
+        ev = {
+            "ts": now_ts(),
+            "kind": kind,                      # DOWN | UP | INFO
+            "device_id": dev.get("id") if dev else None,
+            "name": dev.get("name") if dev else "",
+            "host": dev.get("host") if dev else "",
+            "group": dev.get("group") if dev else "",
+            "critical": bool(dev.get("critical")) if dev else False,
+            "detail": detail,
+            "maint": bool(dev and self.in_maint(dev.get("id"))),     # during maintenance: logged, but no alerts
+            "net": bool(dev) and (bool(self.net_lost) or (kind in ("UP", "SIGOK") and now_ts() < self.net_quiet_until)),   # part of a whole-network outage
+        }
+        self.events.append(ev)
+        self._write_log(ev)
+        if self.notifier is not None:
+            self.notifier.on_event(ev)
+        if self.history is not None:
+            self.history.on_event(ev)
+        stamp = datetime.fromtimestamp(ev["ts"]).strftime("%H:%M:%S")
+        safe_print("[%s] %-5s %s %s %s" % (stamp, kind, ev["name"], ev["host"], detail))
+
+    def _write_log(self, ev):
+        try:
+            os.makedirs(LOG_DIR, exist_ok=True)
+            path = os.path.join(LOG_DIR, datetime.fromtimestamp(ev["ts"]).strftime("%Y-%m-%d") + ".csv")
+            new_file = not os.path.exists(path)
+            with open(path, "a", newline="", encoding="utf-8-sig") as fh:
+                writer = csv.writer(fh)
+                if new_file:
+                    writer.writerow(["time", "event", "device", "host", "group", "critical", "detail"])
+                writer.writerow([fmt_ts(ev["ts"]), ev["kind"], ev["name"], ev["host"],
+                                 ev["group"], "yes" if ev["critical"] else "", ev["detail"]])
+        except OSError:
+            pass
+
+    # ---------- checking ----------
+    @staticmethod
+    def check_device(dev, timeout_ms, cache=None):
+        """Run one check. Always returns a dict with 'latency' (None = no answer)."""
+        check = dev["check"]
+        if check == "tcp":
+            return {"latency": tcp_once(dev["host"], dev["port"], timeout_ms)}
+        if check == "pjlink":
+            return pjlink_check(dev["host"], dev.get("port") or PJLINK_PORT, dev.get("password", ""),
+                                timeout_ms, cache if cache is not None else {})
+        if check == "command":
+            return command_check(dev["host"], dev.get("port"), dev.get("command", ""), dev.get("expect", ""), timeout_ms)
+        if check == "http":
+            return http_check(dev["host"], dev.get("port"), dev.get("path") or "/", dev.get("expect", ""), timeout_ms)
+        return {"latency": ping_once(dev["host"], timeout_ms)}
+
+    def run_round(self):
+        with self.lock:
+            now = now_ts()
+            if self.maint:
+                self._maint_tick()
+            targets = []
+            for d in self.devices:
+                if not d.get("enabled", True):
+                    continue
+                rt = self.runtime.setdefault(d["id"], DeviceRuntime())
+                if d["check"] in SIGNAL_CHECKS and rt.last_check and now - rt.last_check < SIGNAL_MIN_GAP:
+                    continue  # don't hammer control ports
+                targets.append((dict(d), rt.cache))
+            timeout_ms = self.settings["timeout_ms"]
+        if not targets:
+            return
+        futures = [(d, self.pool.submit(self.check_device, d, timeout_ms, cache)) for d, cache in targets]
+        results = []
+        for dev, fut in futures:
+            try:
+                results.append((dev, fut.result()))
+            except Exception:  # never let one bad check kill the loop
+                results.append((dev, {"latency": None}))
+        with self.lock:
+            self._net_guard(results)
+            for dev, result in results:
+                self._apply_result(dev, result)
+
+    NET_MIN = 4               # devices (not this computer) that must all fail together
+
+    def _net_guard(self, results):
+        """Every device stops answering in the same round: that's Show Monitor's own network (cable, Wi-Fi, main switch),
+        not N separate faults. One NO DEVICE ANSWERS event instead of N alerts (call with the lock held)."""
+        local = set(local_ipv4_addresses())
+        loop_ok = os.environ.get("SHOWMON_NET_GUARD_LOOPBACK") == "1"      # tests: fakes on 127.0.0.x count as network devices
+        remote = [r for d, r in results if (loop_ok and d["host"] != "127.0.0.1" or not d["host"].startswith("127."))
+                  and d["host"].lower() != "localhost" and d["host"] not in local]
+        t = now_ts()
+        if any((r or {}).get("latency") is not None for r in remote):
+            self.net_last_ok = t
+            if self.net_lost:
+                announced = self.net_lost.get("announced")
+                since = self.net_lost["since"]
+                self.net_lost = None
+                if announced:
+                    self.net_quiet_until = t + max(8, 3 * self.settings["interval"])      # the "back online" wave that follows is part of it
+                    self.add_event("UP", None, "Network back: devices answer again (no answer for %s)" % fmt_duration(t - since))
+            return
+        if len(remote) < self.NET_MIN:
+            return
+        if self.net_lost is None:
+            self.net_lost = {"since": t, "rounds": 0, "announced": False}
+        self.net_lost["rounds"] += 1
+        if not self.net_lost["announced"] and self.net_lost["rounds"] >= self.settings["fail_threshold"]:
+            self.net_lost["announced"] = True
+            no_ip = not [ip for ip in local if not ip.startswith(("127.", "169.254."))]
+            self.add_event("DOWN", None, ("NO DEVICE ANSWERS: this computer has no network connection (cable / Wi-Fi?)" if no_ip else
+                                          "NO DEVICE ANSWERS: none of the %d devices answers - Show Monitor's own network is probably down "
+                                          "(its cable / Wi-Fi, or the main switch)" % len(remote)))
+
+
+    def _apply_signal(self, dev, rt, result, t, threshold):
+        ok = result.get("signal_ok")
+        text = result.get("signal_text") or ""
+        info = result.get("info") or {}
+        old = rt.info or {}
+        if rt.info is not None and dev["check"] == "pjlink":
+            if info.get("power") and old.get("power") and info["power"] != old["power"]:
+                self.add_event("INFO", dev, "power: %s -> %s" % (old["power"], info["power"]))
+            commanded = rt.cache.get("cmd_input") or (None, 0)
+            if info.get("power") == "On" and old.get("input_label") and info.get("input_label") \
+                    and info["input_label"] != old["input_label"] \
+                    and not (commanded[0] == info.get("input") and time.time() - commanded[1] < 20):
+                self.add_event("INFO", dev, "input changed: %s -> %s" % (old["input_label"], info["input_label"]))
+            new_errors = set(info.get("errors") or []) - set(old.get("errors") or [])
+            if new_errors:
+                self.add_event("INFO", dev, "projector reports: " + ", ".join(sorted(new_errors)))
+        rt.info = info
+        rt.signal_text = text
+        if ok is False:
+            rt.sig_bad += 1
+            if rt.sig_state != "bad" and rt.sig_bad >= SIGNAL_THRESHOLD:
+                rt.sig_state, rt.sig_since, rt.sig_acked = "bad", t, False
+                where = info.get("input_label")
+                self.add_event("NOSIG", dev, (text or "check failed") + ((" on " + where) if where else ""))
+        else:
+            new_state = "ok" if ok else "na"
+            if rt.sig_state == "bad":
+                if ok:
+                    self.add_event("SIGOK", dev, "signal back: %s (after %s)" % (text, fmt_duration(t - (rt.sig_since or t))))
+                else:
+                    self.add_event("INFO", dev, "signal check paused: %s" % (text or "n/a"))
+            if new_state != rt.sig_state:
+                rt.sig_since = t
+            rt.sig_state, rt.sig_bad = new_state, 0
+
+    def _apply_result(self, dev_snapshot, result):
+        if not isinstance(result, dict):
+            result = {"latency": result}
+        latency = result.get("latency")
+        dev = self._find(dev_snapshot["id"])
+        if dev is None or dev["host"] != dev_snapshot["host"] or dev["check"] != dev_snapshot["check"] \
+                or dev.get("port") != dev_snapshot.get("port") or not dev.get("enabled", True):
+            return  # device was edited / removed / paused while the check ran
+        rt = self.runtime.setdefault(dev["id"], DeviceRuntime())
+        t = now_ts()
+        rt.last_check = t
+        rt.checks += 1
+        rt.history.append(None if latency is None else round(latency, 2))
+        threshold = self.settings["fail_threshold"]
+
+        if latency is not None:
+            rt.ok += 1
+            rt.latency = round(latency, 2)
+            rt.last_seen = t
+            rt.fails = 0
+            if rt.status != "up":
+                if rt.status == "down" and rt.down_logged:
+                    outage = t - (rt.down_since or rt.since)
+                    self.add_event("UP", dev, "back online after %s" % fmt_duration(outage))
+                elif rt.status == "down" or (rt.status == "unknown" and rt.checks > 1):
+                    self.add_event("UP", dev, "online")
+                rt.down_logged = False
+                rt.status = "up"
+                rt.since = t
+                rt.acked = False
+                rt.down_since = None
+        else:
+            rt.latency = None
+            rt.fails += 1
+            quiet = dev.get("power_expect") == "off" or bool(rt.power_grace_until and t < rt.power_grace_until)
+            if rt.status != "down" and rt.fails >= threshold:
+                rt.status = "down"
+                rt.since = t
+                rt.down_since = t
+                rt.acked = False
+                rt.down_logged = not quiet
+                if not quiet:
+                    self.add_event("DOWN", dev, ("no response (%d checks)" % rt.fails) if rt.last_seen else
+                                   "not answering since Show Monitor started (%d checks)" % rt.fails)
+            elif rt.status == "down" and not rt.down_logged and not quiet:
+                # it was switched off / starting, but now it should be on and still isn't
+                rt.since = rt.down_since = t
+                rt.acked = False
+                rt.down_logged = True
+                self.add_event("DOWN", dev, "no response (should be on)")
+        if latency is not None and "signal_ok" in result:
+            self._apply_signal(dev, rt, result, t, threshold)
+
+    def loop(self):
+        while not self.stop_flag.is_set():
+            started = time.time()
+            try:
+                self.run_round()
+            except Exception as exc:  # keep running no matter what
+                print("! check round error:", exc)
+            self.round_done = time.time()
+            wait = max(0.05, self.settings["interval"] - (time.time() - started))
+            self.wake.wait(wait)
+            self.wake.clear()
+
+    # ---------- device CRUD ----------
+    def _find(self, dev_id):
+        for d in self.devices:
+            if d["id"] == dev_id:
+                return d
+        return None
+
+    def add_device(self, data):
+        with self.lock:
+            dev = clean_device(data)
+            while self._find(dev["id"]):
+                dev["id"] = uuid.uuid4().hex[:10]
+            self.devices.append(dev)
+            self.runtime[dev["id"]] = DeviceRuntime()
+            self.save()
+            self.add_event("INFO", dev, "device added")
+        self.wake.set()
+        return dev
+
+    def update_device(self, dev_id, data):
+        with self.lock:
+            dev = self._find(dev_id)
+            if dev is None:
+                raise KeyError(dev_id)
+            keys = ("host", "check", "port", "enabled", "command", "expect", "path", "password")
+            before = tuple(dev.get(k) for k in keys)
+            updated = clean_device(data, existing=dev)
+            dev.clear()
+            dev.update(updated)
+            after = tuple(dev.get(k) for k in keys)
+            if before != after:
+                self.runtime[dev_id] = DeviceRuntime()
+            self.save()
+        self.wake.set()
+        return dev
+
+    def delete_device(self, dev_id):
+        with self.lock:
+            dev = self._find(dev_id)
+            if dev is None:
+                raise KeyError(dev_id)
+            self.devices.remove(dev)
+            self.runtime.pop(dev_id, None)
+            self.save()
+            self.add_event("INFO", dev, "device removed")
+
+    @staticmethod
+    def _target_key(d):
+        check = d["check"]
+        return (d["host"].lower(), check,
+                d.get("port") if check != "ping" else None,
+                d.get("command", "") if check == "command" else "",
+                d.get("path", "") if check == "http" else "")
+
+    def _same_target(self, a, b):
+        return self._target_key(a) == self._target_key(b)
+
+    def add_devices(self, items):
+        """Add many devices at once. All-or-nothing: if any row is invalid nothing is
+        added and the errors come back per row, so the user can fix and resend."""
+        if not isinstance(items, list) or not items:
+            raise ValidationError("Nothing to add.")
+        if len(items) > MAX_BULK:
+            raise ValidationError("Too many rows at once (max %d)." % MAX_BULK)
+        with self.lock:
+            cleaned, errors = [], []
+            for idx, raw in enumerate(items):
+                if not isinstance(raw, dict):
+                    errors.append({"index": idx, "error": "Invalid row."})
+                    continue
+                try:
+                    dev = clean_device(raw)
+                except ValidationError as exc:
+                    errors.append({"index": idx, "error": str(exc)})
+                    continue
+                dup = next((d for d in self.devices if self._same_target(d, dev)), None)
+                if dup:
+                    errors.append({"index": idx, "error": "Already monitored as \"%s\"." % dup["name"]})
+                    continue
+                dup = next((c for c in cleaned if self._same_target(c, dev)), None)
+                if dup:
+                    errors.append({"index": idx, "error": "Same IP/check as another row (%s)." % dup["name"]})
+                    continue
+                cleaned.append(dev)
+            if errors:
+                return [], errors
+            for dev in cleaned:
+                while self._find(dev["id"]) or any(c is not dev and c["id"] == dev["id"] for c in cleaned):
+                    dev["id"] = uuid.uuid4().hex[:10]
+                self.devices.append(dev)
+                self.runtime[dev["id"]] = DeviceRuntime()
+            self.save()
+            self.add_event("INFO", {"name": "%d devices" % len(cleaned), "host": "", "group": ""}, "added in one go")
+        self.wake.set()
+        return cleaned, []
+
+    def bulk_update(self, ids, changes):
+        allowed = {k: changes[k] for k in ("group", "enabled", "critical") if k in changes}
+        if not allowed:
+            raise ValidationError("Nothing to change.")
+        ids = set(str(i) for i in ids)
+        with self.lock:
+            count = 0
+            for dev in self.devices:
+                if dev["id"] not in ids:
+                    continue
+                before = dev.get("enabled", True)
+                updated = clean_device(allowed, existing=dev)
+                dev.clear()
+                dev.update(updated)
+                if dev.get("enabled", True) != before:
+                    self.runtime[dev["id"]] = DeviceRuntime()
+                count += 1
+            if count:
+                self.save()
+        self.wake.set()
+        return count
+
+    def bulk_delete(self, ids):
+        ids = set(str(i) for i in ids)
+        with self.lock:
+            keep = [d for d in self.devices if d["id"] not in ids]
+            removed = len(self.devices) - len(keep)
+            if removed:
+                self.devices = keep
+                for i in ids:
+                    self.runtime.pop(i, None)
+                self.save()
+                self.add_event("INFO", {"name": "%d devices" % removed, "host": "", "group": ""}, "removed")
+        return removed
+
+    def reorder(self, ids):
+        with self.lock:
+            lookup = {d["id"]: d for d in self.devices}
+            ordered = [lookup.pop(i) for i in ids if i in lookup]
+            ordered.extend(lookup.values())
+            self.devices = ordered
+            self.save()
+
+    # ---------- maintenance / rehearsal: no alarms or alerts for chosen devices until a time ----------
+    def in_maint(self, dev_id, t=None):
+        m = self.maint.get(dev_id)
+        return bool(m and m["until"] > (t or now_ts()))
+
+    def _maint_names(self, devs):
+        """'Projection (all 6), Media 1' - whole groups by their name, the rest one by one."""
+        ids = set(d["id"] for d in devs)
+        parts, done = [], set()
+        for d in devs:
+            g = d.get("group") or ""
+            if g in done:
+                continue
+            members = [x for x in self.devices if (x.get("group") or "") == g]
+            if len(members) > 1 and all(x["id"] in ids for x in members):
+                parts.append("%s (all %d)" % (g or "Other", len(members)))
+                done.add(g)
+        parts += [d["name"] for d in devs if (d.get("group") or "") not in done]
+        text = ", ".join(parts)
+        return text if len(text) <= 300 else text[:297] + "..."
+
+    def start_maint(self, ids, minutes=None, until=None, note=""):
+        with self.lock:
+            want = set(str(i) for i in (ids or []))
+            devs = [d for d in self.devices if d["id"] in want]
+            if not devs:
+                raise ValidationError("Pick the devices or groups for maintenance.")
+            t = now_ts()
+            if until:
+                m = re.fullmatch(r"\s*(\d{1,2})[:.](\d{2})\s*", str(until))
+                if not m or int(m.group(1)) > 23 or int(m.group(2)) > 59:
+                    raise ValidationError("Write the end time like 15:00.")
+                end = datetime.now().replace(hour=int(m.group(1)), minute=int(m.group(2)), second=0, microsecond=0)
+                if end.timestamp() <= t + 30:
+                    end += timedelta(days=1)          # 08:00 when it's already 14:00 = tomorrow morning
+                end_ts = end.timestamp()
+            else:
+                try:
+                    minutes = int(minutes)
+                except (TypeError, ValueError):
+                    raise ValidationError("How long should maintenance last?")
+                if not 1 <= minutes <= 24 * 60:
+                    raise ValidationError("Maintenance can last 1 minute to 24 hours.")
+                end_ts = t + minutes * 60
+            if end_ts - t > 24 * 3600 + 60:
+                raise ValidationError("Maintenance can last 24 hours at most.")
+            note = re.sub(r"\s+", " ", str(note or "")).strip()[:80]
+            for d in devs:
+                self.maint[d["id"]] = {"until": end_ts, "note": note}
+            self.save()
+            self.add_event("INFO", None, "Maintenance until %s%s: %s - no alarms or alerts for them" % (
+                datetime.fromtimestamp(end_ts).strftime("%H:%M"), (" (" + note + ")") if note else "", self._maint_names(devs)))
+        return {"until": end_ts, "count": len(devs)}
+
+    def end_maint(self, ids=None):
+        with self.lock:
+            keys = [k for k in self.maint if ids is None or not ids or k in set(ids)]
+            n = self._finish_maint(keys, "ended")
+            self.save()
+        return n
+
+    def _finish_maint(self, keys, why):
+        """Maintenance over: anything still offline / without signal alarms and alerts from now on (call with the lock held)."""
+        devs = [d for d in self.devices if d["id"] in set(keys)]
+        for k in keys:
+            self.maint.pop(k, None)
+        if not devs:
+            return 0
+        self.add_event("INFO", None, "Maintenance %s: %s" % (why, self._maint_names(devs)))
+        for d in devs:
+            rt = self.runtime.get(d["id"])
+            if not rt or not d.get("enabled", True) or d.get("power_expect") == "off":
+                continue
+            if rt.status == "down":
+                rt.acked, rt.down_logged = False, True
+                self.add_event("DOWN", d, "still offline after maintenance")
+            elif rt.sig_state == "bad":
+                rt.sig_acked = False
+                self.add_event("NOSIG", d, "still no signal after maintenance: %s" % (rt.signal_text or "check failed"))
+        return len(devs)
+
+    def _maint_tick(self):
+        t = now_ts()
+        known = set(d["id"] for d in self.devices)
+        for k in [k for k in self.maint if k not in known]:     # removed, or another show opened
+            self.maint.pop(k, None)
+        done = [k for k, v in self.maint.items() if v["until"] <= t]
+        if done:
+            self._finish_maint(done, "time up")
+            self.save()
+
+    def ack(self, dev_id=None):
+        with self.lock:
+            for d in self.devices:
+                if dev_id is None or d["id"] == dev_id:
+                    rt = self.runtime.get(d["id"])
+                    if rt and rt.status == "down":
+                        rt.acked = True
+                    if rt and rt.sig_state == "bad":
+                        rt.sig_acked = True
+                    if rt and rt.aud_state == "silent":
+                        rt.aud_acked = True
+
+    def test_check(self, data):
+        """Run a check once with the given (unsaved) settings - for the Test button."""
+        with self.lock:
+            existing = self._find(str(data.get("id") or "")) if data.get("id") else None
+            dev = clean_device(dict(data, name=data.get("name") or "test"))
+            if existing and not data.get("password") and not data.get("clear_password"):
+                dev["password"] = existing.get("password", "")
+            timeout_ms = max(self.settings["timeout_ms"], 2000)
+        result = self.check_device(dev, timeout_ms, {})
+        out = {"reachable": result.get("latency") is not None, "latency": result.get("latency")}
+        for key in ("signal_ok", "signal_text", "info", "raw"):
+            if key in result:
+                out[key] = result[key]
+        return out
+
+    def test_camera(self, data):
+        """Grab one picture with the given (unsaved) camera settings - for the Test camera button."""
+        with self.lock:
+            existing = self._find(str(data.get("id") or "")) if data.get("id") else None
+            dev = clean_device(dict(data, name=data.get("name") or "test"))
+            if existing and not data.get("cam_password") and not data.get("clear_cam_password"):
+                dev["cam_password"] = existing.get("cam_password", "")
+        if dev["cam_mode"] == "none":
+            raise ValidationError("Pick a camera source first.")
+        started = time.time()
+        live, probes = [], []
+        if dev["cam_mode"] == "ffmpeg" and ffmpeg_available():
+            for q in (("hd", "sd") if dev.get("cam_url_sd") else ("hd",)):
+                t = threading.Thread(target=lambda q=q: live.append(live_probe(dev, q)), daemon=True)
+                t.start()
+                probes.append(t)
+        ok, error, jpg = camera_grab(dev)
+        for t in probes:
+            t.join(20)
+        live.sort(key=lambda x: x["q"])
+        where = redact(camera_url(dev)) if dev["cam_mode"] != "ndi" else \
+            ("NDI source: " + dev["cam_url"] if dev["cam_url"] else "NDI source at " + dev["host"])
+        if not ok:
+            return {"ok": False, "error": error, "url": where, "live": live}
+        where = error or where   # on success camera_grab returns which source it actually used
+        size = jpeg_size(jpg)
+        return {"ok": True, "image": "data:image/jpeg;base64," + base64.b64encode(jpg).decode("ascii"),
+                "size": "%dx%d" % size if size else "", "kb": round(len(jpg) / 1024.0), "ms": int((time.time() - started) * 1000),
+                "url": where, "live": live}
+
+    def test_matrix(self, data):
+        """'Test matrix' button: read the routing with the given (unsaved) settings."""
+        with self.lock:
+            existing = self._find(str(data.get("id") or "")) if data.get("id") else None
+            dev = clean_device(dict(data, name=data.get("name") or "test"))
+            if existing and not data.get("matrix_password") and not data.get("clear_matrix_password"):
+                dev["matrix_password"] = existing.get("matrix_password", "")
+        if dev.get("matrix", "none") == "none":
+            return {"ok": False, "message": "Pick the matrix model first."}
+        return matrix_test(dev)
+
+    def test_snmp(self, data):
+        """'Test SNMP' button: read the switch with the given (unsaved) settings."""
+        with self.lock:
+            existing = self._find(str(data.get("id") or "")) if data.get("id") else None
+            dev = clean_device(dict(data, name=data.get("name") or "test"))
+            if existing and not data.get("snmp_community") and not data.get("clear_snmp_community"):
+                dev["snmp_community"] = existing.get("snmp_community", "")
+        return snmp_test(dev)
+
+    def test_ptz(self, data):
+        """'Test PTZ' button: talk to the camera with the given (unsaved) settings."""
+        with self.lock:
+            existing = self._find(str(data.get("id") or "")) if data.get("id") else None
+            dev = clean_device(dict(data, name=data.get("name") or "test"))
+            if existing and not data.get("cam_password") and not data.get("clear_cam_password"):
+                dev["cam_password"] = existing.get("cam_password", "")
+        return ptz_test(dev)
+
+    def update_settings(self, data):
+        with self.lock:
+            if "show_name" in data:
+                self.show_name = (str(data["show_name"]).strip() or APP_NAME)[:80]
+            for key, default in DEFAULT_SETTINGS.items():
+                if key in data:
+                    try:
+                        self.settings[key] = type(default)(data[key])
+                    except (TypeError, ValueError):
+                        raise ValidationError("Invalid value for %s." % key)
+            self._clamp_settings()
+            self.save()
+        self.wake.set()
+
+    # ---------- CSV ----------
+    CSV_FIELDS = ["name", "host", "group", "check", "port", "notes", "critical", "enabled",
+                  "command", "expect", "path", "signal_alarm",
+                  "mac", "power_method", "power_on", "power_off", "power_port",
+                  "cam_mode", "cam_url", "cam_user", "cam_fps",
+                  "ptz_proto", "ptz_port", "ptz_presets",
+                  "audio_src", "audio_host", "audio_port", "audio_points", "audio_silence_db", "audio_silence_s", "audio_loud_db",
+                  "audio_hours", "stats", "stats_port", "watch_procs", "watch_displays", "snmp", "snmp_port",
+                  "matrix", "matrix_port", "matrix_inputs", "matrix_outputs", "matrix_route_cmd",
+                  "cam_url_sd"]   # passwords / communities never exported
+
+    def export_devices_csv(self):
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(self.CSV_FIELDS)
+        with self.lock:
+            for d in self.devices:
+                writer.writerow([
+                    d["name"], d["host"], d["group"], d["check"], d.get("port") or "",
+                    d.get("notes", ""), "yes" if d.get("critical") else "",
+                    "yes" if d.get("enabled", True) else "no",
+                    d.get("command", ""), d.get("expect", ""), d.get("path", ""),
+                    "yes" if d.get("signal_alarm", True) else "no",
+                    d.get("mac", ""), d.get("power_method", "none"), d.get("power_on", ""), d.get("power_off", ""),
+                    d.get("power_port") or "",
+                    d.get("cam_mode", "none"), d.get("cam_url", ""), d.get("cam_user", ""), d.get("cam_fps", 5),
+                    d.get("ptz_proto", "none"), d.get("ptz_port") or "",
+                    "; ".join(("%d %s" % (p["num"], p["label"])).strip() for p in d.get("ptz_presets") or []),
+                    d.get("audio_src", "none"), d.get("audio_host", ""), d.get("audio_port") or "",
+                    "; ".join(("%s %s" % (p["key"], p["label"])).strip() for p in d.get("audio_points") or []),
+                    d.get("audio_silence_db", -60), d.get("audio_silence_s", 10),
+                    "" if d.get("audio_loud_db") is None else d.get("audio_loud_db"), d.get("audio_hours", ""),
+                    d.get("stats", "auto"), d.get("stats_port") or "",
+                    "; ".join(d.get("watch_procs") or []), d.get("watch_displays") or "",
+                    d.get("snmp", "off"), d.get("snmp_port") or "",
+                    d.get("matrix", "none"), d.get("matrix_port") or "", d.get("matrix_inputs") or "", d.get("matrix_outputs") or "",
+                    d.get("matrix_route_cmd", ""), d.get("cam_url_sd", ""),
+                ])
+        return buf.getvalue()
+
+    def import_devices_csv(self, text):
+        reader = csv.DictReader(io.StringIO(text.lstrip("﻿")))
+        if not reader.fieldnames or "name" not in [f.strip().lower() for f in reader.fieldnames]:
+            raise ValidationError("CSV needs a header row with at least: name, host")
+        added, errors = 0, []
+
+        def truthy(v, default):
+            v = str(v or "").strip().lower()
+            if not v:
+                return default
+            return v in ("1", "yes", "y", "true", "x", "on")
+
+        for lineno, row in enumerate(reader, start=2):
+            row = {(k or "").strip().lower(): (v or "").strip() for k, v in row.items()}
+            if not row.get("name") and not row.get("host"):
+                continue
+            data = {
+                "name": row.get("name"),
+                "host": row.get("host") or row.get("ip"),
+                "group": row.get("group"),
+                "check": (row.get("check") or "ping").lower(),
+                "port": row.get("port") or None,
+                "notes": row.get("notes"),
+                "critical": truthy(row.get("critical"), False),
+                "enabled": truthy(row.get("enabled"), True),
+                "command": row.get("command") or "",
+                "expect": row.get("expect") or "",
+                "path": row.get("path") or "",
+                "signal_alarm": truthy(row.get("signal_alarm"), True),
+                "password": row.get("password") or "",
+                "mac": row.get("mac") or "",
+                "power_method": row.get("power_method") or "",
+                "power_on": row.get("power_on") or "",
+                "power_off": row.get("power_off") or "",
+                "power_port": row.get("power_port") or None,
+                "cam_mode": (row.get("cam_mode") or "none").lower(),
+                "cam_url": row.get("cam_url") or "",
+                "cam_url_sd": row.get("cam_url_sd") or "",
+                "cam_user": row.get("cam_user") or "",
+                "cam_password": row.get("cam_password") or "",
+                "cam_fps": row.get("cam_fps") or 5,
+                "ptz_proto": (row.get("ptz_proto") or "none").lower(),
+                "ptz_port": row.get("ptz_port") or None,
+                "ptz_presets": row.get("ptz_presets") or "",
+                "audio_src": (row.get("audio_src") or "none").lower(),
+                "audio_host": row.get("audio_host") or "",
+                "audio_port": row.get("audio_port") or None,
+                "audio_points": row.get("audio_points") or "",
+                "audio_silence_db": row.get("audio_silence_db") or -60,
+                "audio_silence_s": row.get("audio_silence_s") or 10,
+                "audio_loud_db": row.get("audio_loud_db") if "audio_loud_db" in row else -3,
+                "audio_hours": row.get("audio_hours") or "",
+                "stats": row.get("stats") or "auto",
+                "stats_port": row.get("stats_port") or None,
+                "watch_procs": row.get("watch_procs") or "",
+                "watch_displays": row.get("watch_displays") or 0,
+                "snmp": row.get("snmp") or "off",
+                "snmp_port": row.get("snmp_port") or None,
+                "matrix": row.get("matrix") or "none",
+                "matrix_port": row.get("matrix_port") or None,
+                "matrix_inputs": row.get("matrix_inputs") or None,
+                "matrix_outputs": row.get("matrix_outputs") or None,
+                "matrix_route_cmd": row.get("matrix_route_cmd") or "",
+                "matrix_password": row.get("matrix_password") or "",
+            }
+            try:
+                self.add_device(data)
+                added += 1
+            except ValidationError as exc:
+                errors.append("Line %d: %s" % (lineno, exc))
+        return added, errors
+
+    def export_events_csv(self):
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(["time", "event", "device", "host", "group", "critical", "detail"])
+        with self.lock:
+            for ev in self.events:
+                writer.writerow([fmt_ts(ev["ts"]), ev["kind"], ev["name"], ev["host"],
+                                 ev["group"], "yes" if ev["critical"] else "", ev["detail"]])
+        return buf.getvalue()
+
+    # ---------- snapshot for the UI ----------
+    def snapshot(self):
+        with self.lock:
+            t = now_ts()
+            devices = []
+            summary = {"total": 0, "up": 0, "down": 0, "nosignal": 0, "warn": 0, "unknown": 0, "paused": 0, "alarm": 0,
+                       "signal_devices": 0, "standby": 0, "off": 0, "starting": 0, "warming": 0, "maint": 0}
+            warn_ms = self.settings["warn_latency_ms"]
+            for d in self.devices:
+                rt = self.runtime.get(d["id"]) or DeviceRuntime()
+                hist = list(rt.history)
+                fails_in_hist = sum(1 for h in hist if h is None)
+                loss = round(100.0 * fails_in_hist / len(hist), 1) if hist else None
+                info = rt.info or {}
+                has_audio = (d.get("audio_src") or "none") != "none"
+                aud = rt.aud_state if has_audio and d.get("enabled", True) else "na"
+                watch_bad = rt.watch_state == "bad" and bool(rt.stats_at and time.time() - rt.stats_at < 40) and \
+                    d.get("stats", "auto") != "off" and bool(d.get("watch_procs") or d.get("watch_displays"))
+                if d["check"] in SIGNAL_CHECKS or has_audio:
+                    summary["signal_devices"] += 1
+                expect_off = d.get("power_expect") == "off"
+                in_grace = bool(rt.power_grace_until and t < rt.power_grace_until)
+                pj_power = info.get("power") if d["check"] == "pjlink" else None
+                if not d.get("enabled", True):
+                    state = "paused"
+                elif rt.status == "down" or (rt.status == "unknown" and (expect_off or in_grace)):
+                    if expect_off:
+                        state = "off"
+                    elif in_grace:
+                        state = "starting"
+                    else:
+                        state = "down" if rt.status == "down" else "unknown"
+                elif rt.status == "up" and pj_power == "Standby":
+                    state = "standby"          # on the network, but powered down
+                elif rt.status == "up" and pj_power in ("Warming up", "Cooling down"):
+                    state = "warming"
+                elif rt.status == "up" and expect_off:
+                    state = "standby"          # marked off, but still answers on the network
+                elif rt.status == "up" and (rt.sig_state == "bad" or aud == "silent" or watch_bad):
+                    state = "nosignal"
+                elif rt.status == "up" and (rt.fails > 0 or (rt.latency is not None and rt.latency > warn_ms)
+                                            or info.get("errors") or info.get("error") or aud == "loud"
+                                            or (aud == "na" and has_audio and rt.aud_text)
+                                            or (rt.stats_warn and rt.stats_at and time.time() - rt.stats_at < 60)
+                                            or (rt.matrix_warn and d.get("matrix", "none") != "none")):
+                    state = "warn"
+                elif rt.status == "up":
+                    state = "up"
+                else:
+                    state = "unknown"
+                in_maint = self.in_maint(d["id"], t)
+                if in_maint and state in ("down", "nosignal", "warn", "unknown"):
+                    state = "maint"            # being worked on: shown, but no alarm
+                summary["total"] += 1
+                summary[state] += 1
+                alarm = (state == "down" and not rt.acked) or \
+                        (state == "nosignal" and rt.sig_state == "bad" and d.get("signal_alarm", True) and not rt.sig_acked)
+                if alarm:
+                    summary["alarm"] += 1
+                item = dict(d)
+                item["has_password"] = bool(item.pop("password", ""))   # never send passwords to browsers
+                item["has_shutdown_password"] = bool(item.pop("shutdown_password", ""))
+                item["has_cam_password"] = bool(item.pop("cam_password", ""))
+                item["has_snmp_community"] = bool(item.pop("snmp_community", ""))
+                item["has_matrix_password"] = bool(item.pop("matrix_password", ""))
+                item.update({
+                    "state": state,
+                    "latency": rt.latency,
+                    "history": hist,
+                    "loss": loss,
+                    "fails": rt.fails,
+                    "since": rt.since,
+                    "last_seen": rt.last_seen,
+                    "last_check": rt.last_check,
+                    "maint": dict(self.maint[d["id"]]) if in_maint else None,
+                    "uptime": round(100.0 * rt.ok / rt.checks, 1) if rt.checks else None,
+                    "checks": rt.checks,
+                    "acked": rt.acked if state != "nosignal" else (rt.sig_acked if rt.sig_state == "bad" else False),
+                    "alarm": alarm,
+                    "signal": {"state": rt.sig_state, "text": rt.signal_text, "since": rt.sig_since,
+                               "info": info} if d["check"] in SIGNAL_CHECKS else None,
+                    "audio": {"state": aud, "text": rt.aud_text, "since": rt.aud_since, "points": rt.aud_points,
+                              "live": rt.aud_live, "armed": rt.aud_armed, "model": rt.aud_model} if has_audio else None,
+                    "stats": dict(rt.stats, age=round(time.time() - rt.stats_at), warn=rt.stats_warn, procs=None)
+                    if rt.stats and d.get("stats", "auto") != "off" else None,
+                    "watch": {"state": "bad" if watch_bad else rt.watch_state, "text": rt.watch_text, "items": rt.watch_items,
+                              "since": rt.watch_since} if (d.get("watch_procs") or d.get("watch_displays")) else None,
+                })
+                devices.append(item)
+            return {
+                "app": APP_NAME,
+                "version": APP_VERSION,
+                "show_name": self.show_name,
+                "settings": dict(self.settings),
+                "server_time": t,
+                "started": self.started,
+                "devices": devices,
+                "summary": summary,
+                "events": list(self.events)[-300:],
+                "groups": [dict(g) for g in self.groups],
+                "net_lost": {"since": self.net_lost["since"]} if self.net_lost and self.net_lost.get("announced") else None,
+            }
+
+
+# --------------------------------------------------------------------------- #
+#  Video matrix: read the routing (who is on which output), switch it, presets
+# --------------------------------------------------------------------------- #
+
+MATRIX_MODELS = {
+    "videohub": ("Blackmagic Videohub", 9990),
+    "extron": ("Extron (SIS)", 23),
+    "kramer": ("Kramer (Protocol 3000)", 5000),
+    "lightware": ("Lightware (LW3)", 6107),
+    "kumo": ("AJA KUMO", 80),
+    "custom": ("Other (route command only)", 23),
+}
+MATRIX_MAX = 288
+MX_SILENT = "The matrix took the connection but didn't answer (busy, or another program is connected?)"
+
+
+class MatrixError(Exception):
+    pass
+
+
+class _MxSock(object):
+    """Small text connection: send, and read until a condition or until it goes quiet."""
+
+    def __init__(self, host, port, timeout=3.0):
+        try:
+            self.s = socket.create_connection((host, int(port)), timeout=timeout)
+        except (OSError, ValueError):
+            raise MatrixError("No answer from the matrix on port %s (is the IP / port right, is it on the network?)" % port)
+        self.buf = ""
+
+    def send(self, text):
+        try:
+            self.s.sendall(text.encode("latin-1", "replace"))
+        except OSError as exc:
+            raise MatrixError("The matrix closed the connection (%s)" % exc)
+
+    def read(self, done=None, timeout=3.0, quiet=0.5):
+        """Read until done(buf) is true, or nothing new arrived for `quiet` s after something did, or `timeout`."""
+        end, got_at = time.time() + timeout, None
+        while time.time() < end:
+            if done and done(self.buf):
+                break
+            if got_at and not done and time.time() - got_at > quiet:
+                break
+            self.s.settimeout(0.15)
+            try:
+                chunk = self.s.recv(65536)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if not chunk:
+                break
+            self.buf += chunk.decode("utf-8", "replace").replace("\r\n", "\n")
+            got_at = time.time()
+        out, self.buf = self.buf, ""
+        return out
+
+    def close(self):
+        try:
+            self.s.close()
+        except OSError:
+            pass
+
+
+def _mx_port(dev):
+    return dev.get("matrix_port") or MATRIX_MODELS.get(dev.get("matrix"), ("", 23))[1]
+
+
+def _mx_size(dev, default=8):
+    return int(dev.get("matrix_inputs") or default), int(dev.get("matrix_outputs") or default)
+
+
+def _videohub_parse(text):
+    r = {"in_names": {}, "out_names": {}, "routes": {}}
+    for block in text.split("\n\n"):
+        lines = [l for l in block.strip("\n").split("\n") if l.strip()]
+        if not lines:
+            continue
+        head, body = lines[0].strip(), lines[1:]
+        if head == "VIDEOHUB DEVICE:":
+            for l in body:
+                k, _, v = l.partition(":")
+                if k.strip() == "Video inputs" and v.strip().isdigit():
+                    r["inputs"] = int(v)
+                elif k.strip() == "Video outputs" and v.strip().isdigit():
+                    r["outputs"] = int(v)
+                elif k.strip() == "Model name":
+                    r["model"] = v.strip()
+        elif head in ("INPUT LABELS:", "OUTPUT LABELS:", "VIDEO OUTPUT ROUTING:"):
+            for l in body:
+                a, _, b = l.strip().partition(" ")
+                if not a.isdigit():
+                    continue
+                if head == "VIDEO OUTPUT ROUTING:":
+                    if b.strip().isdigit():
+                        r["routes"][int(a) + 1] = int(b) + 1
+                else:
+                    r["in_names" if head.startswith("INPUT") else "out_names"][int(a) + 1] = b.strip()
+    return r
+
+
+def _vh_dump_done(buf):
+    """The status dump is complete: protocol 2.x ends it with "END PRELUDE:", older ones after the routing block."""
+    if re.search(r"(^|\n)END PRELUDE:\s*\n", buf):
+        return True
+    i = buf.find("VIDEO OUTPUT ROUTING:")
+    return i >= 0 and buf.find("\n\n", i) >= 0 and "END PRELUDE" not in buf[:i] and "Version: 2." not in buf[:i]
+
+
+def _vh_check(text):
+    """Plain errors for what a Videohub (or Blackmagic's Videohub software) can say instead of its routing."""
+    if not text.strip():
+        raise MatrixError(MX_SILENT)
+    if "VIDEOHUB DEVICE:" in text and re.search(r"Device present:\s*false", text):
+        raise MatrixError("Blackmagic's Videohub software answers, but no Videohub is connected to it (Device present: false).")
+    if re.search(r"Device present:\s*needs_update", text):
+        raise MatrixError("The Videohub needs a firmware update (Blackmagic Videohub Setup) before it can be controlled.")
+    if "VIDEO OUTPUT ROUTING:" not in text:
+        raise MatrixError("That doesn't answer like a Blackmagic Videohub (port 9990).")
+
+
+def _extron_login(c, dev):
+    """Read the Extron's hello; if it asks for a password, send the one saved on the device (SIS: "Password:" → "Login ...")."""
+    banner = c.read(timeout=1.0, quiet=0.3)
+    if not re.search(r"password", banner, re.I):
+        return
+    pw = dev.get("matrix_password") or ""
+    if not pw:
+        raise MatrixError("The Extron asks for a password: enter it in the device settings (Video matrix → Password).")
+    c.send(pw + "\r")
+    reply = c.read(lambda b: re.search(r"Login\s+\w+\s*\n|password|E\d\d", b, re.I), timeout=3)
+    if re.search(r"Login", reply, re.I):
+        return
+    if re.search(r"password|E\d\d", reply, re.I):
+        raise MatrixError("The Extron didn't accept the password (check it in the device settings).")
+    raise MatrixError("The Extron didn't answer after the password (%s)" % (reply.strip()[:60] or "no answer"))
+
+
+def _kumo_get(dev, param):
+    url = "http://%s:%s/config?action=get&configid=0&paramid=%s" % (dev["host"], _mx_port(dev), param)
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "ShowMonitor"}), timeout=3) as resp:
+            return str(json.loads(resp.read().decode("utf-8", "replace") or "{}").get("value", ""))
+    except (OSError, ValueError) as exc:
+        raise MatrixError("The KUMO didn't answer (%s)" % getattr(exc, "reason", exc))
+
+
+def matrix_read(dev, names=True):
+    """{inputs, outputs, routes {out: in}, in_names, out_names, model} straight from the matrix (numbers start at 1)."""
+    kind = dev.get("matrix")
+    host, port = dev["host"], _mx_port(dev)
+    if kind == "custom":
+        n_in, n_out = _mx_size(dev)
+        return {"inputs": n_in, "outputs": n_out, "routes": {}, "in_names": {}, "out_names": {}, "blind": True}
+    if kind == "kumo":
+        n_in = int(_kumo_get(dev, "eParamID_NumberOfSources") or 0) or _mx_size(dev, 16)[0]
+        n_out = int(_kumo_get(dev, "eParamID_NumberOfDestinations") or 0) or _mx_size(dev, 16)[1]
+        r = {"inputs": n_in, "outputs": n_out, "routes": {}, "in_names": {}, "out_names": {}, "model": "AJA KUMO"}
+        for o in range(1, n_out + 1):
+            v = _kumo_get(dev, "eParamID_XPT_Destination%d_Status" % o)
+            if v.isdigit() and int(v):
+                r["routes"][o] = int(v)
+        if names:
+            for i in range(1, n_in + 1):
+                r["in_names"][i] = _kumo_get(dev, "eParamID_XPT_Source%d_Line_1" % i)
+            for o in range(1, n_out + 1):
+                r["out_names"][o] = _kumo_get(dev, "eParamID_XPT_Destination%d_Line_1" % o)
+        return r
+    c = _MxSock(host, port)
+    try:
+        if kind == "videohub":
+            text = c.read(_vh_dump_done, timeout=4)
+            _vh_check(text)
+            r = _videohub_parse(text)
+            r.setdefault("inputs", max(list(r["in_names"]) + list(r["routes"].values()) + [0]))
+            r.setdefault("outputs", max(list(r["out_names"]) + list(r["routes"]) + [0]))
+            return r
+        if kind == "extron":
+            _extron_login(c, dev)
+            c.send("I")
+            info = c.read(lambda b: "\n" in b, timeout=2)
+            m = re.search(r"V(?:id)?\s*(\d+)\s*X\s*(\d+)", info, re.I)
+            n_in, n_out = (int(m.group(1)), int(m.group(2))) if m else _mx_size(dev)
+            r = {"inputs": n_in, "outputs": n_out, "routes": {}, "in_names": {}, "out_names": {}, "model": "Extron " + info.strip()[:40]}
+            for o in range(1, min(n_out, MATRIX_MAX) + 1):
+                c.send("%d%%" % o)            # Extron SIS: "N%" = which video input is on output N
+                line = c.read(lambda b: "\n" in b, timeout=1.5).strip()
+                if line.isdigit() and int(line):
+                    r["routes"][o] = int(line)
+                elif line.startswith("E"):
+                    break
+            return r
+        if kind == "kramer":
+            n_in, n_out = _mx_size(dev)
+            c.send("#\r")
+            hello = c.read(lambda b: "OK" in b or "ERR" in b, timeout=2)
+            if not hello.strip():
+                raise MatrixError(MX_SILENT)
+            if "~" not in hello:
+                raise MatrixError("That doesn't answer like a Kramer (Protocol 3000, port 5000).")
+            c.send("#ROUTE? 1,*\r")
+            text = c.read(timeout=3, quiet=0.5)
+            r = {"inputs": n_in, "outputs": n_out, "routes": {}, "in_names": {}, "out_names": {}, "model": "Kramer"}
+            for o, i in re.findall(r"ROUTE\s+1,(\d+),(\d+)", text):
+                if int(i):
+                    r["routes"][int(o)] = int(i)
+            if r["routes"]:
+                r["outputs"] = max(n_out, max(r["routes"]))
+            return r
+        if kind == "lightware":
+            c.send("GET /MEDIA/XP/VIDEO.DestinationConnectionList\n")
+            text = c.read(lambda b: "DestinationConnectionList=" in b and b.rstrip(" ").endswith("\n"), timeout=3)
+            m = re.search(r"DestinationConnectionList=([^\n]*)", text)
+            if not m and not text.strip():
+                raise MatrixError(MX_SILENT)
+            if not m:
+                raise MatrixError("That doesn't answer like a Lightware (LW3, port 6107).")
+            c.send("GET /MEDIA/XP/VIDEO.SourcePortCount\n")
+            cnt = re.search(r"SourcePortCount=(\d+)", c.read(lambda b: "SourcePortCount=" in b and b.endswith("\n"), timeout=2))
+            items = [x.strip() for x in m.group(1).split(";")]
+            r = {"inputs": int(cnt.group(1)) if cnt else _mx_size(dev)[0], "outputs": len(items), "routes": {}, "in_names": {},
+                 "out_names": {}, "model": "Lightware"}
+            for o, x in enumerate(items, 1):
+                if re.fullmatch(r"I\d+", x):
+                    r["routes"][o] = int(x[1:])
+            return r
+        raise MatrixError("Pick the matrix model.")
+    finally:
+        c.close()
+
+
+def matrix_route(dev, inp, out):
+    """Put input `inp` on output `out` (numbers start at 1). Returns a short message; raises MatrixError."""
+    kind = dev.get("matrix")
+    inp, out = int(inp), int(out)
+    if kind == "custom":
+        tmpl = dev.get("matrix_route_cmd") or ""
+        if not tmpl:
+            raise MatrixError("Set the route command for this matrix first (device settings → Video matrix).")
+        cmd = tmpl.replace("{in}", str(inp)).replace("{out}", str(out)).replace("{in0}", str(inp - 1)).replace("{out0}", str(out - 1))
+        ok, msg = http_request(dev["host"], _mx_port(dev), cmd) if dev.get("matrix_via") == "http" else tcp_send(dev["host"], _mx_port(dev), cmd)
+        if not ok:
+            raise MatrixError(msg)
+        return msg
+    if kind == "kumo":
+        url = "http://%s:%s/config?action=set&configid=0&paramid=eParamID_XPT_Destination%d_Status&value=%d" % (dev["host"], _mx_port(dev), out, inp)
+        try:
+            urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "ShowMonitor"}), timeout=3).read()
+        except OSError as exc:
+            raise MatrixError("The KUMO didn't answer (%s)" % getattr(exc, "reason", exc))
+        return "ok"
+    c = _MxSock(dev["host"], _mx_port(dev))
+    try:
+        if kind == "videohub":
+            _vh_check(c.read(_vh_dump_done, timeout=4))
+            c.send("VIDEO OUTPUT ROUTING:\n%d %d\n\n" % (out - 1, inp - 1))
+            reply = c.read(lambda b: "ACK" in b or "NAK" in b, timeout=3)
+            if "NAK" in reply or "ACK" not in reply:
+                raise MatrixError("The Videohub refused it (does input %d / output %d exist?)" % (inp, out))
+            return "ok"
+        if kind == "extron":
+            _extron_login(c, dev)
+            c.send("%d*%d!" % (inp, out))
+            reply = c.read(lambda b: "\n" in b, timeout=2).strip()
+            if not re.search(r"Out0*%d\s+In0*%d" % (out, inp), reply):
+                raise MatrixError("The Extron refused it (%s)" % (reply or "no answer"))
+            return "ok"
+        if kind == "kramer":
+            c.send("#ROUTE 1,%d,%d\r" % (out, inp))
+            reply = c.read(lambda b: "OK" in b or "ERR" in b, timeout=2)
+            if "OK" not in reply:
+                raise MatrixError("The Kramer refused it (%s)" % (reply.strip() or "no answer"))
+            return "ok"
+        if kind == "lightware":
+            c.send("CALL /MEDIA/XP/VIDEO:switch(I%d:O%d)\n" % (inp, out))
+            reply = c.read(lambda b: "mO " in b or "mE " in b or "\n" in b, timeout=2)
+            if "mO " not in reply:
+                raise MatrixError("The Lightware refused it (%s)" % (reply.strip() or "no answer"))
+            return "ok"
+        raise MatrixError("Pick the matrix model.")
+    finally:
+        c.close()
+
+
+def parse_matrix_names(value):
+    """'1 Media server A' / '2: Camera' lines (or a dict) -> {"1": "Media server A", ...}; plain lines count up from 1."""
+    if isinstance(value, dict):
+        items = [(str(k), str(v)) for k, v in value.items()]
+    else:
+        items, n = [], 0
+        for line in str(value or "").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            m = re.match(r"^(\d{1,3})\s*[:=.)-]?\s+(.*)$", line) or re.match(r"^(\d{1,3})\s*[:=]\s*(.*)$", line)
+            if m:
+                n = int(m.group(1))
+                items.append((str(n), m.group(2)))
+            else:
+                n += 1
+                items.append((str(n), line))
+    out = {}
+    for k, v in items:
+        if k.isdigit() and 1 <= int(k) <= MATRIX_MAX and v.strip():
+            out[str(int(k))] = v.strip()[:40]
+    return out
+
+
+class MatrixHub(object):
+    """Reads every matrix every 15 s (names every 5 min), logs routing changes, warns when it differs from the expected preset."""
+    POLL = 15
+    NAMES_EVERY = 300
+
+    def __init__(self, monitor):
+        self.m = monitor
+        self.lock = threading.Lock()
+        self.state = {}               # id -> {at, error, inputs, outputs, routes, in_names, out_names, model, names_at}
+        self.ours = {}                # id -> {out: (in, time)} routes we just made (not "changed by someone")
+        self.busy = {}
+        threading.Thread(target=self._loop, name="matrix", daemon=True).start()
+
+    def _devices(self):
+        with self.m.lock:
+            return [dict(d) for d in self.m.devices if d.get("matrix", "none") != "none" and d.get("enabled", True)]
+
+    def _loop(self):
+        nxt = {}
+        while True:
+            try:
+                devs = self._devices()
+                live = set(d["id"] for d in devs)
+                with self.lock:
+                    for k in list(self.state):
+                        if k not in live:
+                            self.state.pop(k, None)
+                for d in devs:
+                    if time.time() >= nxt.get(d["id"], 0) and not self.busy.get(d["id"]):
+                        nxt[d["id"]] = time.time() + self.POLL
+                        self.busy[d["id"]] = True
+                        threading.Thread(target=self.poll, args=(d,), daemon=True).start()
+            except Exception as exc:   # never let the matrix reader die
+                safe_print("! matrix:", exc)
+            time.sleep(1)
+
+    def poll(self, dev):
+        try:
+            old = self.state.get(dev["id"]) or {}
+            names = time.time() - old.get("names_at", 0) > self.NAMES_EVERY or dev.get("matrix") != "kumo"
+            try:
+                r = matrix_read(dev, names=names)
+                r["error"] = ""
+            except MatrixError as exc:
+                r = dict(old, error=str(exc))
+            except Exception as exc:
+                r = dict(old, error="couldn't read the matrix (%s)" % exc)
+            r["at"] = time.time()
+            if names and not r["error"]:
+                r["names_at"] = time.time()
+            elif old.get("names_at"):
+                r.setdefault("names_at", old["names_at"])
+                if not r.get("in_names"):
+                    r["in_names"], r["out_names"] = old.get("in_names", {}), old.get("out_names", {})
+            if r.get("blind"):
+                r["routes"] = dict(old.get("routes") or {})       # can't read it back: keep what we sent
+            with self.lock:
+                self.state[dev["id"]] = r
+            self._changes(dev, old, r)
+        finally:
+            self.busy[dev["id"]] = False
+
+    def name(self, dev, side, n, r=None):
+        own = (dev.get("matrix_in_names" if side == "in" else "matrix_out_names") or {}).get(str(n))
+        r = r or self.state.get(dev["id"]) or {}
+        theirs = (r.get("in_names" if side == "in" else "out_names") or {}).get(n)
+        return own or theirs or ("In %d" % n if side == "in" else "Out %d" % n)
+
+    def _label(self, dev, side, n, r=None):
+        nm = self.name(dev, side, n, r)
+        base = ("In %d" if side == "in" else "Out %d") % n
+        return base if nm == base else "%s %d (%s)" % ("In" if side == "in" else "Out", n, nm)
+
+    def _changes(self, dev, old, r):
+        if r.get("error"):
+            if not old.get("error") and old.get("at"):
+                with self.m.lock:
+                    self.m.add_event("INFO", self.m._find(dev["id"]) or dev, "matrix not answering: %s" % r["error"])
+            return
+        real = None
+        with self.m.lock:
+            real = self.m._find(dev["id"])
+        if real is None:
+            return
+        if old.get("error") and old.get("at"):
+            with self.m.lock:
+                self.m.add_event("INFO", real, "matrix answering again")
+        ours = self.ours.get(dev["id"]) or {}
+        if old.get("routes") is not None and old.get("at") and not old.get("error") and not r.get("blind"):
+            changed = []
+            for o, i in sorted(r["routes"].items()):
+                if old["routes"].get(o) != i:
+                    mine = ours.get(o)
+                    if mine and mine[0] == i and time.time() - mine[1] < 60:
+                        continue
+                    changed.append("%s now shows %s" % (self._label(real, "out", o, r), self._label(real, "in", i, r)))
+            if changed:
+                with self.m.lock:
+                    self.m.add_event("INFO", real, "routing changed on the matrix: " + "; ".join(changed[:6]) +
+                                     (" (+%d more)" % (len(changed) - 6) if len(changed) > 6 else ""))
+        self._expect(real, r)
+
+    def _expect(self, dev, r):
+        want = self.preset(dev, dev.get("matrix_expect"))
+        diff = []
+        if want and not r.get("error") and not r.get("blind"):
+            for o, i in sorted(want["routes"].items(), key=lambda kv: int(kv[0])):
+                if r["routes"].get(int(o)) != int(i):
+                    diff.append(int(o))
+        with self.m.lock:
+            rt = self.m.runtime.get(dev["id"])
+            if rt is None:
+                return
+            text = ("routing differs from preset \"%s\" on %s" % (want["name"], ", ".join("Out %d" % o for o in diff[:8]) +
+                                                                     (" +%d" % (len(diff) - 8) if len(diff) > 8 else ""))) if diff else ""
+            if text and not rt.matrix_warn:
+                self.m.add_event("INFO", self.m._find(dev["id"]) or dev, text)
+            elif rt.matrix_warn and not text and want:
+                self.m.add_event("INFO", self.m._find(dev["id"]) or dev, "routing matches preset \"%s\" again" % want["name"])
+            rt.matrix_warn = text
+
+    @staticmethod
+    def preset(dev, name):
+        for p in dev.get("matrix_presets") or []:
+            if name and p["name"].lower() == str(name).lower():
+                return p
+        return None
+
+    # ----- for the browser -----
+    def summary(self, dev):
+        r = self.state.get(dev["id"])
+        if not r:
+            return {"reading": True}
+        with self.m.lock:
+            rt = self.m.runtime.get(dev["id"])
+            warn = rt.matrix_warn if rt else ""
+        return {"inputs": r.get("inputs"), "outputs": r.get("outputs"), "error": r.get("error", ""), "age": round(time.time() - r["at"]),
+                "routed": len(r.get("routes") or {}), "warn": warn, "expect": dev.get("matrix_expect") or "", "blind": bool(r.get("blind"))}
+
+    def detail(self, dev):
+        r = self.state.get(dev["id"]) or {}
+        n_in, n_out = int(r.get("inputs") or 0), int(r.get("outputs") or 0)
+        want = self.preset(dev, dev.get("matrix_expect"))
+        with self.m.lock:
+            rt = self.m.runtime.get(dev["id"])
+            warn = rt.matrix_warn if rt else ""
+        return {"id": dev["id"], "name": dev["name"], "model": r.get("model") or MATRIX_MODELS.get(dev.get("matrix"), ("",))[0],
+                "error": r.get("error", ""), "at": r.get("at"), "blind": bool(r.get("blind")), "reading": not r,
+                "inputs": [{"n": i, "name": self.name(dev, "in", i, r)} for i in range(1, min(n_in, MATRIX_MAX) + 1)],
+                "outputs": [{"n": o, "name": self.name(dev, "out", o, r), "in": (r.get("routes") or {}).get(o),
+                             "want": int(want["routes"][str(o)]) if want and str(o) in want["routes"] else None}
+                            for o in range(1, min(n_out, MATRIX_MAX) + 1)],
+                "presets": [{"name": p["name"], "count": len(p["routes"])} for p in dev.get("matrix_presets") or []],
+                "expect": dev.get("matrix_expect") or "", "warn": warn}
+
+    # ----- commands -----
+    def route(self, dev_id, routes, why=""):
+        """routes {out: in}. Returns (ok, message)."""
+        with self.m.lock:
+            dev = self.m._find(dev_id)
+            dev = dict(dev) if dev else None
+        if dev is None:
+            raise KeyError(dev_id)
+        if dev.get("matrix", "none") == "none":
+            return False, "This device isn't set up as a video matrix."
+        done, errs = [], []
+        for o, i in sorted(routes.items()):
+            try:
+                matrix_route(dev, i, o)
+                self.ours.setdefault(dev_id, {})[int(o)] = (int(i), time.time())
+                done.append((int(o), int(i)))
+                st = self.state.get(dev_id)
+                if st and st.get("blind"):
+                    st.setdefault("routes", {})[int(o)] = int(i)
+            except MatrixError as exc:
+                errs.append("Out %s: %s" % (o, exc))
+                break
+        with self.m.lock:
+            real = self.m._find(dev_id) or dev
+            if done:
+                self.m.add_event("INFO", real, (why + ": " if why else "routed ") + "; ".join(
+                    "%s -> %s" % (self._label(real, "in", i), self._label(real, "out", o)) for o, i in done[:6]) +
+                    (" (+%d more)" % (len(done) - 6) if len(done) > 6 else ""))
+            if errs:
+                self.m.add_event("INFO", real, "routing failed - " + errs[0])
+        if done and not dev.get("matrix") == "custom":
+            threading.Thread(target=self.poll, args=(dev,), daemon=True).start()
+        if errs:
+            return False, errs[0]
+        return True, ("Routed %d output%s" % (len(done), "" if len(done) == 1 else "s")) if len(done) != 1 else \
+            "%s → %s" % (self.name(dev, "in", done[0][1]), self.name(dev, "out", done[0][0]))
+
+    def command(self, dev_id, data, can_edit):
+        act = data.get("action")
+        with self.m.lock:
+            dev = self.m._find(dev_id)
+            if dev is None:
+                raise KeyError(dev_id)
+            if act in ("save", "delete", "expect") and not can_edit:
+                return False, "Presets are saved / changed from the show laptop."
+            if act == "save":
+                name = re.sub(r"\s+", " ", str(data.get("name") or "")).strip()[:40]
+                if not name:
+                    raise ValidationError("Give the preset a name, e.g. Show or Rehearsal.")
+                r = self.state.get(dev_id) or {}
+                if r.get("error") or not r.get("routes"):
+                    raise ValidationError("Can't read the routing right now, so there's nothing to save.")
+                outs = data.get("outputs")
+                routes = {str(o): int(i) for o, i in r["routes"].items() if not outs or int(o) in [int(x) for x in outs]}
+                presets = [p for p in dev.get("matrix_presets") or [] if p["name"].lower() != name.lower()]
+                if len(presets) >= 20:
+                    raise ValidationError("20 presets at most: delete one first.")
+                presets.append({"name": name, "routes": routes})
+                dev["matrix_presets"] = presets
+                self.m.save()
+                self.m.add_event("INFO", dev, "matrix preset \"%s\" saved (%d outputs)" % (name, len(routes)))
+                return True, "Preset \"%s\" saved." % name
+            if act == "delete":
+                name = str(data.get("name") or "")
+                before = len(dev.get("matrix_presets") or [])
+                dev["matrix_presets"] = [p for p in dev.get("matrix_presets") or [] if p["name"].lower() != name.lower()]
+                if (dev.get("matrix_expect") or "").lower() == name.lower():
+                    dev["matrix_expect"] = ""
+                self.m.save()
+                return len(dev["matrix_presets"]) < before, "Preset deleted."
+            if act == "expect":
+                name = str(data.get("name") or "")
+                if name and not self.preset(dev, name):
+                    raise ValidationError("Unknown preset.")
+                dev["matrix_expect"] = self.preset(dev, name)["name"] if name else ""
+                self.m.save()
+                rt = self.m.runtime.get(dev_id)
+                if rt and not name:
+                    rt.matrix_warn = ""
+                snap = dict(dev)
+            if act == "recall":
+                p = self.preset(dev, data.get("name"))
+                if not p:
+                    raise ValidationError("Unknown preset.")
+                routes, why = {int(o): int(i) for o, i in p["routes"].items()}, "preset \"%s\" recalled" % p["name"]
+                p = dict(p)
+        if act == "expect":
+            r = self.state.get(dev_id)
+            if r:
+                self._expect(snap, r)
+            return True, ("Show Monitor now warns when the routing differs from \"%s\"." % snap["matrix_expect"]) if snap["matrix_expect"] else "Routing watch off."
+        if act == "recall":
+            r = self.state.get(dev_id) or {}
+            if not r.get("error") and r.get("routes") and not r.get("blind"):
+                routes = {o: i for o, i in routes.items() if r["routes"].get(o) != i}      # only what differs
+            if not routes:
+                return True, "Already as preset \"%s\"." % p["name"]
+            return self.route(dev_id, routes, why)
+        if act == "route":
+            try:
+                o, i = int(data.get("output")), int(data.get("input"))
+            except (TypeError, ValueError):
+                raise ValidationError("Pick an input and an output.")
+            r = self.state.get(dev_id) or {}
+            if not (1 <= i <= int(r.get("inputs") or MATRIX_MAX) and 1 <= o <= int(r.get("outputs") or MATRIX_MAX)):
+                raise ValidationError("This matrix has %s inputs and %s outputs." % (r.get("inputs"), r.get("outputs")))
+            return self.route(dev_id, {o: i})
+        raise ValidationError("Unknown matrix action.")
+
+
+def matrix_test(dev):
+    try:
+        r = matrix_read(dev)
+    except MatrixError as exc:
+        return {"ok": False, "message": str(exc)}
+    if r.get("blind"):
+        return {"ok": True, "message": "Route command set: Show Monitor can switch this matrix but can't read its routing back (%d x %d)." % (r["inputs"], r["outputs"])}
+    named = sum(1 for v in list(r["in_names"].values()) + list(r["out_names"].values()) if v)
+    return {"ok": True, "message": "%s: %d inputs x %d outputs, %d output%s routed%s." % (
+        r.get("model") or "Matrix", r["inputs"], r["outputs"], len(r["routes"]), "" if len(r["routes"]) == 1 else "s",
+        (", %d names read" % named) if named else "")}
+
+
+# --------------------------------------------------------------------------- #
+#  Inventory: the company's gear (tags, serials, MACs), where each item is, and which items are on the network
+# --------------------------------------------------------------------------- #
+
+INV_STATUS = {"store": "In store", "out": "Out at a show", "repair": "Repair", "lost": "Missing"}
+INV_CATEGORIES = ["Projector", "LED processor", "Camera", "Media server", "Computer", "Switch", "Audio", "Video", "Lighting",
+                  "Control", "Power", "Cable", "Other"]
+INV_MAX = 5000
+INV_FIELDS = ["tag", "name", "category", "model", "serial", "mac", "status", "show", "notes"]
+
+
+def _inv_mac(value):
+    raw = str(value or "").strip()
+    mac = re.sub(r"[^0-9A-Fa-f]", "", raw)
+    if raw and (len(mac) != 12 or re.search(r"[^0-9A-Fa-f:.\- ]", raw)):
+        raise ValidationError("MAC address should look like AA:BB:CC:DD:EE:FF.")
+    return ":".join(mac[i:i + 2] for i in range(0, 12, 2)).upper() if mac else ""
+
+
+class Inventory(object):
+    """inventory.json next to the config (machine level: the same gear list whatever show is open)."""
+
+    def __init__(self, monitor):
+        self.m = monitor
+        self.lock = threading.RLock()
+        self.items = []
+        self.arp = {"at": 0, "table": {}}
+        self.load()
+
+    def path(self):
+        return os.path.join(os.path.dirname(os.path.abspath(self.m.config_path)), "inventory.json")
+
+    def load(self):
+        try:
+            with open(self.path(), encoding="utf-8") as fh:
+                data = json.load(fh)
+            self.items = [i for i in data.get("items") or [] if isinstance(i, dict) and i.get("id") and i.get("name")]
+        except (OSError, ValueError):
+            self.items = []
+
+    def save(self):
+        tmp = self.path() + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"format": "showmonitor-inventory", "saved": now_ts(), "items": self.items}, fh, indent=1, ensure_ascii=False)
+        os.replace(tmp, self.path())
+
+    def _find(self, iid):
+        for i in self.items:
+            if i["id"] == iid:
+                return i
+        return None
+
+    @staticmethod
+    def _log(item, what):
+        item.setdefault("log", []).append({"t": now_ts(), "what": what})
+        item["log"] = item["log"][-50:]
+
+    def clean(self, data, existing=None):
+        item = dict(existing or {})
+        for key, limit in (("tag", 30), ("name", 80), ("category", 30), ("model", 80), ("serial", 60), ("notes", 300)):
+            if key in data or not existing:
+                item[key] = re.sub(r"\s+", " ", str(data.get(key) or "")).strip()[:limit]
+        if not item.get("name"):
+            raise ValidationError("Give the item a name (e.g. Epson EB-PU2010 projector).")
+        if "mac" in data or not existing:
+            item["mac"] = _inv_mac(data.get("mac"))
+        if item.get("tag"):
+            for other in self.items:
+                if other.get("id") != item.get("id") and (other.get("tag") or "").lower() == item["tag"].lower():
+                    raise ValidationError("Asset tag %s is already used by %s." % (item["tag"], other["name"]))
+        if item.get("mac"):
+            for other in self.items:
+                if other.get("id") != item.get("id") and other.get("mac") == item["mac"]:
+                    raise ValidationError("MAC %s is already on %s." % (item["mac"], other["name"]))
+        item.setdefault("status", "store")
+        item.setdefault("show", "")
+        return item
+
+    # ----- edit (laptop) -----
+    def save_item(self, data):
+        with self.lock:
+            existing = self._find(str(data.get("id") or "")) if data.get("id") else None
+            if data.get("id") and existing is None:
+                raise ValidationError("That item was deleted meanwhile.")
+            if existing is None and len(self.items) >= INV_MAX:
+                raise ValidationError("The inventory is full (%d items)." % INV_MAX)
+            item = self.clean(data, existing)
+            if existing is None:
+                item["id"] = uuid.uuid4().hex[:10]
+                item["since"] = now_ts()
+                self._log(item, "added")
+                self.items.append(item)
+            else:
+                changed = [k for k in ("tag", "name", "serial", "mac") if existing.get(k) != item.get(k)]
+                existing.clear()
+                existing.update(item)
+                if changed:
+                    self._log(existing, "edited: " + ", ".join(changed))
+                item = existing
+            self.save()
+            return dict(item)
+
+    def delete(self, ids):
+        with self.lock:
+            ids = set(str(i) for i in ids or [])
+            before = len(self.items)
+            self.items = [i for i in self.items if i["id"] not in ids]
+            self.save()
+            return before - len(self.items)
+
+    def import_csv(self, text):
+        """Columns (any order, header row): tag, name, category, model, serial, mac, notes. Same tag = update that item."""
+        reader = csv.DictReader(io.StringIO(str(text or "").lstrip("﻿")))
+        if not reader.fieldnames or "name" not in [f.strip().lower() for f in reader.fieldnames]:
+            raise ValidationError("The first row must name the columns, with at least: name (also tag, category, model, serial, mac, notes).")
+        added, updated, errors = 0, 0, []
+        with self.lock:
+            for n, row in enumerate(reader, 2):
+                row = {str(k or "").strip().lower(): (v or "").strip() for k, v in row.items()}
+                if not any(row.values()):
+                    continue
+                data = {k: row.get(k, "") for k in ("tag", "name", "category", "model", "serial", "mac", "notes")}
+                same = next((i for i in self.items if data["tag"] and (i.get("tag") or "").lower() == data["tag"].lower()), None)
+                try:
+                    if same:
+                        self.save_item(dict(data, id=same["id"]))
+                        updated += 1
+                    else:
+                        self.save_item(data)
+                        added += 1
+                except ValidationError as exc:
+                    errors.append("Line %d: %s" % (n, exc))
+        return {"added": added, "updated": updated, "errors": errors[:20]}
+
+    def export_csv(self):
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow(INV_FIELDS + ["since"])
+        with self.lock:
+            for i in self.items:
+                w.writerow([i.get(k, "") if k != "status" else INV_STATUS.get(i.get("status"), "") for k in INV_FIELDS] +
+                           [fmt_ts(i["since"]) if i.get("since") else ""])
+        return buf.getvalue()
+
+    def from_devices(self, ids):
+        """Make inventory items from monitored devices (name, MAC, group as category)."""
+        with self.m.lock:
+            devs = [dict(d) for d in self.m.devices if d["id"] in set(ids or [])]
+        made, skipped = 0, []
+        for d in devs:
+            if d.get("mac") and any(i.get("mac") == d["mac"] for i in self.items):
+                skipped.append(d["name"])
+                continue
+            cat = next((c for c in INV_CATEGORIES if c.lower() in (d.get("group") or "").lower() or c.lower() in d["name"].lower()), "Other")
+            try:
+                self.save_item({"name": d["name"], "mac": d.get("mac") or "", "category": cat,
+                                "notes": "from Show Monitor (%s)" % d["host"]})
+                made += 1
+            except ValidationError as exc:
+                skipped.append("%s (%s)" % (d["name"], exc))
+        return {"added": made, "skipped": skipped}
+
+    # ----- crew (laptop or PIN phone): where things are -----
+    def move(self, ids, status, show=None):
+        if status not in INV_STATUS:
+            raise ValidationError("Unknown status.")
+        with self.m.lock:
+            show = (show or self.m.show_name or "").strip()[:80] if status == "out" else ""
+        with self.lock:
+            moved = []
+            for i in self.items:
+                if i["id"] in set(ids or []) and (i.get("status"), i.get("show", "")) != (status, show):
+                    i["status"], i["show"], i["since"] = status, show, now_ts()
+                    self._log(i, INV_STATUS[status] + ((": " + show) if show else ""))
+                    moved.append(i["tag"] or i["name"])
+            if moved:
+                self.save()
+        if moved:
+            with self.m.lock:
+                self.m.add_event("INFO", None, "Inventory: %d item%s %s%s" % (
+                    len(moved), "" if len(moved) == 1 else "s", {"out": "out to", "store": "back in store", "repair": "to repair",
+                                                                  "lost": "marked missing"}[status], (" " + show) if show else ""))
+        return len(moved)
+
+    # ----- which items are on the network now (by MAC) -----
+    def seen(self, devices=None):
+        with self.lock:
+            if not any(i.get("mac") for i in self.items):
+                return {}
+        if time.time() - self.arp["at"] > 30:
+            try:
+                table = {ip: mac.upper() for ip, mac in read_arp_table().items()}
+            except Exception:
+                table = {}
+            self.arp = {"at": time.time(), "table": table}
+        by_mac = {}
+        for ip, mac in self.arp["table"].items():
+            by_mac.setdefault(mac, ip)
+        devs = {}
+        for d in (devices if devices is not None else self.m.snapshot()["devices"]):
+            mac = d.get("mac") or self.arp["table"].get(d["host"], "")
+            if mac:
+                devs[mac] = d
+        out = {}
+        with self.lock:
+            for i in self.items:
+                mac = i.get("mac")
+                if not mac:
+                    continue
+                d = devs.get(mac)
+                if d:
+                    out[i["id"]] = {"device": d["name"], "device_id": d["id"], "ip": d["host"],
+                                    "online": d["state"] not in ("down", "unknown", "paused", "off")}
+                elif mac in by_mac:
+                    out[i["id"]] = {"device": "", "device_id": "", "ip": by_mac[mac], "online": True}
+        return out
+
+    def asset_tags(self, devices):
+        """device id -> asset tag / name, for the cards."""
+        out = {}
+        for iid, s in self.seen(devices).items():
+            if s["device_id"]:
+                i = self._find(iid)
+                if i:
+                    out[s["device_id"]] = i.get("tag") or i["name"]
+        return out
+
+    def state(self):
+        seen = self.seen()
+        with self.lock:
+            items = [dict(i, seen=seen.get(i["id"])) for i in self.items]
+        with self.m.lock:
+            show = self.m.show_name
+        return {"items": items, "statuses": INV_STATUS, "categories": sorted(set(INV_CATEGORIES) | {i.get("category") for i in items if i.get("category")}),
+                "show": show, "counts": {k: sum(1 for i in items if i.get("status") == k) for k in INV_STATUS}}
+
+
+def packing_html(inv, show):
+    st = inv.state()
+    show = show or st["show"]
+    items = [i for i in st["items"] if i.get("status") == "out" and i.get("show") == show]
+    seen_not_out = [i for i in st["items"] if i.get("seen") and not (i.get("status") == "out" and i.get("show") == show)]
+    esc = html_escape
+    rows, cat = [], None
+    for i in sorted(items, key=lambda x: ((x.get("category") or "Other").lower(), (x.get("tag") or "").lower(), x["name"].lower())):
+        if (i.get("category") or "Other") != cat:
+            cat = i.get("category") or "Other"
+            rows.append('<tr class="grp"><td colspan="7">%s (%d)</td></tr>' % (esc(cat), sum(1 for x in items if (x.get("category") or "Other") == cat)))
+        s = i.get("seen")
+        rows.append("<tr><td class='box'>☐</td><td class='box'>☐</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>" % (
+            esc(i.get("tag") or ""), esc(i["name"]), esc(i.get("model") or ""), esc(i.get("serial") or ""),
+            ("<span class='good'>on the network now (%s)</span>" % esc(s["ip"])) if s and s.get("online") else ""))
+    extra = "".join("<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>" % (
+        esc(i.get("tag") or ""), esc(i["name"]), esc(INV_STATUS.get(i.get("status"), "") + ((": " + i["show"]) if i.get("show") else "")),
+        esc(i["seen"]["ip"])) for i in seen_not_out)
+    return ("<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'>"
+            "<title>%s - packing list</title><style>%s .box{width:34px;text-align:center;font-size:16px}</style></head><body>"
+            "<div class='bar'><button type='button' onclick='history.length>1?history.back():window.close()'>Close</button>"
+            "<button type='button' class='primary' onclick='window.print()'>Print / save as PDF</button></div><div class='page'>"
+            "<h1>%s</h1><div class='sub'>Packing list · %d item%s out to this show · printed %s</div>"
+            "<h2>Gear out to this show</h2>%s"
+            "%s<div class='foot'><span>Made by Show Monitor v%s · tick Out when it leaves, Back when it's back in store</span></div></div></body></html>") % (
+        esc(show), REPORT_CSS, esc(show), len(items), "" if len(items) == 1 else "s", esc(datetime.now().strftime("%d %b %Y %H:%M")),
+        ("<div class='tw'><table><thead><tr><th class='box'>Out</th><th class='box'>Back</th><th>Tag</th><th>Item</th><th>Model</th>"
+         "<th>Serial</th><th>Seen</th></tr></thead><tbody>%s</tbody></table></div>" % "".join(rows)) if items else
+        "<p class='empty'>Nothing is checked out to this show yet: in Show Monitor, Inventory → tick the items → Out to this show.</p>",
+        ("<h2>On the network here, but not checked out to this show</h2><div class='tw'><table><thead><tr><th>Tag</th><th>Item</th>"
+         "<th>Inventory says</th><th>Seen at</th></tr></thead><tbody>%s</tbody></table></div>" % extra) if extra else "",
+        APP_VERSION)
+
+
+# --------------------------------------------------------------------------- #
+#  History: one line a minute per device (state, ping, CPU, temperatures) + the events,
+#  one file per day in history/ next to the config; graphs and the post-show report read it
+# --------------------------------------------------------------------------- #
+
+HIST_STEP = 60             # seconds between samples
+HIST_KEEP_DAYS = 120
+# state letters in the files, and how bad each one is (the worst one wins when minutes are merged)
+HIST_CODE = {"up": "u", "warn": "w", "down": "d", "nosignal": "n", "standby": "s", "off": "o", "starting": "b",
+             "warming": "m", "paused": "p", "unknown": "x", "maint": "r"}
+HIST_WORST = "pusombrxwnd"         # later = worse
+HIST_COUNTED = "uwdn"               # minutes that count for availability (expected on and checked)
+HIST_INFO_RE = re.compile(r"running hot|busy|almost full|errors rising|port \S+ DOWN|projector reports|too loud|"
+                          r"meters stopped|failed|PROGRAM STOPPED|SCREEN MISSING", re.I)
+
+
+def _hist_worse(a, b):
+    return a if HIST_WORST.find(a) >= HIST_WORST.find(b) else b
+
+
+class History(object):
+    """Writes and reads history/<day>.jsonl. Lines: {"t", "names": {id: [name, group, host]}, "show"} when the list changes,
+    {"t", "d": {id: [state, ms, cpu, cpu_temp, gpu_temp, ram]}} every minute, {"t", "ev": event} for every event."""
+
+    def __init__(self, monitor):
+        self.monitor = monitor
+        self.lock = threading.Lock()
+        self.names = None
+        self.day = None
+        self.cache = {}                # path -> {"pos", "names", "samples", "events"} (read incrementally)
+        self.pruned = None
+        monitor.history = self
+        threading.Thread(target=self._loop, name="history", daemon=True).start()
+
+    def folder(self):
+        return os.path.join(os.path.dirname(os.path.abspath(self.monitor.config_path)), "history")
+
+    def _path(self, ts):
+        return os.path.join(self.folder(), datetime.fromtimestamp(ts).strftime("%Y-%m-%d") + ".jsonl")
+
+    def _write(self, obj):
+        try:
+            os.makedirs(self.folder(), exist_ok=True)
+            with open(self._path(obj["t"]), "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n")
+        except OSError:
+            pass
+
+    def on_event(self, ev):
+        if not ev.get("device_id") and ev["kind"] == "INFO" and not (ev.get("detail") or "").startswith("Maintenance"):
+            return
+        e = {"kind": ev["kind"], "id": ev.get("device_id"), "name": ev.get("name") or "", "detail": ev.get("detail") or ""}
+        if ev.get("maint"):
+            e["m"] = 1
+        if ev.get("net"):
+            e["n"] = 1
+        with self.lock:
+            self._write({"t": ev["ts"], "ev": e})
+
+    def _loop(self):
+        time.sleep(HIST_STEP - time.time() % HIST_STEP + 1)
+        while True:
+            try:
+                self.sample()
+            except Exception as exc:   # history must never stop the program
+                print("! history:", exc)
+            time.sleep(max(5, HIST_STEP - time.time() % HIST_STEP + 1))
+
+    def sample(self, t=None):
+        mon = self.monitor
+        snap = mon.snapshot()
+        t = int(t or time.time())
+        per = max(1, int(round(HIST_STEP / max(1, snap["settings"].get("interval") or 5))))
+        names, rows = {}, {}
+        for d in snap["devices"]:
+            names[d["id"]] = [d["name"], d.get("group") or "", d["host"]]
+            hist = [h for h in (d.get("history") or [])[-per:] if h is not None]
+            ms = round(sum(hist) / len(hist), 1) if hist else None
+            s = d.get("stats") if d.get("stats") and (d["stats"].get("age") or 0) < 90 else {}
+            cpu = (s.get("cpu") or {}) if s else {}
+            gtemps = [g.get("temp") for g in (s.get("gpus") or []) if g.get("temp") is not None] if s else []
+            code = HIST_CODE.get(d["state"], "x")
+            if snap.get("net_lost") and code in "dw":
+                code = "x"                 # our own network was down: we don't know, so it doesn't count against the device
+            rows[d["id"]] = [code, ms, cpu.get("usage"), cpu.get("temp"),
+                             max(gtemps) if gtemps else None, (s.get("ram") or {}).get("usage") if s else None]
+        day = datetime.fromtimestamp(t).strftime("%Y-%m-%d")
+        with self.lock:
+            if names != self.names or day != self.day:
+                self._write({"t": t, "show": snap["show_name"], "names": names})
+                self.names, self.day = names, day
+            if rows:
+                self._write({"t": t, "d": rows})
+        if self.pruned != day:
+            self.pruned = day
+            self._prune()
+
+    def _prune(self):
+        cutoff = (datetime.now() - timedelta(days=HIST_KEEP_DAYS)).strftime("%Y-%m-%d")
+        try:
+            for f in os.listdir(self.folder()):
+                if re.fullmatch(r"\d{4}-\d\d-\d\d\.jsonl", f) and f[:10] < cutoff:
+                    os.remove(os.path.join(self.folder(), f))
+        except OSError:
+            pass
+
+    # ----- reading -----
+    def _day(self, path):
+        """Everything in one day file; only the new part of a growing file is read again."""
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            return None
+        with self.lock:
+            c = self.cache.get(path)
+            if c is None or size < c["pos"]:
+                c = {"pos": 0, "names": [], "samples": [], "events": []}
+            if size > c["pos"]:
+                try:
+                    with open(path, "rb") as fh:
+                        fh.seek(c["pos"])
+                        chunk = fh.read(size - c["pos"])
+                except OSError:
+                    return c
+                end = chunk.rfind(b"\n") + 1          # leave a half-written last line for next time
+                for line in chunk[:end].splitlines():
+                    try:
+                        o = json.loads(line.decode("utf-8"))
+                        t = int(o["t"])
+                    except (ValueError, KeyError, TypeError, UnicodeDecodeError):
+                        continue
+                    if "d" in o:
+                        c["samples"].append((t, o["d"]))
+                    elif "ev" in o:
+                        c["events"].append(dict(o["ev"], ts=t))
+                    elif "names" in o:
+                        c["names"].append((t, o.get("show") or "", o["names"]))
+                c["pos"] += end
+            self.cache[path] = c
+            if len(self.cache) > 8:
+                for k in sorted(self.cache)[:len(self.cache) - 8]:
+                    if k != path:
+                        self.cache.pop(k, None)
+            return c
+
+    def read(self, t0, t1):
+        """(samples, events, names) between t0 and t1; names = id -> [name, group, host, show] (latest wins)."""
+        samples, events, names = [], [], {}
+        day = datetime.fromtimestamp(t0).date()
+        while day <= datetime.fromtimestamp(t1).date():
+            c = self._day(os.path.join(self.folder(), day.strftime("%Y-%m-%d") + ".jsonl"))
+            day += timedelta(days=1)
+            if not c:
+                continue
+            for t, show, nm in c["names"]:
+                if t <= t1:
+                    for k, v in nm.items():
+                        names[k] = list(v[:3]) + [show]
+            samples.extend(s for s in c["samples"] if t0 <= s[0] <= t1)
+            events.extend(e for e in c["events"] if t0 <= e["ts"] <= t1)
+        return samples, events, names
+
+    @staticmethod
+    def _range(q, default_hours=24):
+        now = time.time()
+        try:
+            t1 = float(q.get("to") or now)
+            t0 = float(q.get("from") or (t1 - float(q.get("hours") or default_hours) * 3600))
+        except ValueError:
+            raise ValidationError("Bad time range.")
+        t1 = min(t1, now)
+        if t1 - t0 < 600:
+            t0 = t1 - 600
+        if t1 - t0 > 62 * 86400:
+            raise ValidationError("Pick at most two months at a time.")
+        return t0, t1
+
+    def device(self, dev_id, q):
+        """Graph points for one device: [t, worst state, avg ping, max cpu, max cpu temp, max gpu temp, max ram] per bucket."""
+        t0, t1 = self._range(q)
+        samples, events, names = self.read(t0, t1)
+        n = 360
+        step = max(HIST_STEP, (t1 - t0) / n)
+        buckets = {}
+        for t, rows in samples:
+            r = rows.get(dev_id)
+            if not r:
+                continue
+            b = int((t - t0) // step)
+            cur = buckets.get(b)
+            if cur is None:
+                buckets[b] = [r[0], [r[1]] if r[1] is not None else [], r[2], r[3], r[4], r[5]]
+                continue
+            cur[0] = _hist_worse(r[0], cur[0])
+            if r[1] is not None:
+                cur[1].append(r[1])
+            for i in (2, 3, 4, 5):
+                if r[i] is not None and (cur[i] is None or r[i] > cur[i]):
+                    cur[i] = r[i]
+        points = [[round(t0 + (b + 0.5) * step), v[0], round(sum(v[1]) / len(v[1]), 1) if v[1] else None] + v[2:]
+                  for b, v in sorted(buckets.items())]
+        nm = names.get(dev_id) or [dev_id, "", "", ""]
+        evs = [e for e in events if e.get("id") == dev_id][-200:]
+        return {"id": dev_id, "name": nm[0], "group": nm[1], "host": nm[2], "from": t0, "to": t1, "step": step,
+                "points": points, "events": evs}
+
+    def overview(self, q):
+        """A state strip per device (worst state per bucket, '' = not recorded) for the timeline of the whole show."""
+        t0, t1 = self._range(q)
+        samples, events, names = self.read(t0, t1)
+        n = 240
+        step = max(HIST_STEP, (t1 - t0) / n)
+        strips = {}
+        for t, rows in samples:
+            b = min(n - 1, int((t - t0) // step))
+            for k, r in rows.items():
+                s = strips.setdefault(k, [""] * n)
+                s[b] = _hist_worse(r[0], s[b]) if s[b] else r[0]
+        with self.monitor.lock:
+            order = [d["id"] for d in self.monitor.devices]
+            gorder = [g["name"] for g in self.monitor.groups]
+            for d in self.monitor.devices:
+                names[d["id"]] = [d["name"], d.get("group") or "", d["host"], ""]
+        rank = {i: n for n, i in enumerate(order)}
+        ids = sorted(strips, key=lambda i: (i not in rank, gorder.index((names.get(i) or ["", ""])[1]) if (names.get(i) or ["", ""])[1] in gorder else len(gorder),
+                                            rank.get(i, 0), (names.get(i) or [i])[0].lower()))
+        return {"from": t0, "to": t1, "step": step, "buckets": n,
+                "devices": [{"id": i, "name": (names.get(i) or [i])[0], "group": (names.get(i) or ["", ""])[1],
+                             "current": i in order, "strip": "".join(c or "-" for c in strips[i])} for i in ids]}
+
+    def report_data(self, t0, t1, only_show=True):
+        """Numbers for the post-show report."""
+        samples, events, names = self.read(t0, t1)
+        mon = self.monitor
+        with mon.lock:
+            show = mon.show_name
+            current = [d["id"] for d in mon.devices]
+            cur_info = {d["id"]: [d["name"], d.get("group") or "", d["host"]] for d in mon.devices}
+            group_order = [g["name"] for g in mon.groups]
+        keep = set(current) | {k for k, v in names.items() if v[3] == show} if only_show else set(names) | set(current)
+        stats = {}
+        last_t = {}
+        for t, rows in samples:
+            for k, r in rows.items():
+                if k not in keep:
+                    continue
+                st = stats.setdefault(k, {"min": 0, "counted": 0, "down": 0, "nosig": 0, "warn": 0, "ms": [], "cpu": None,
+                                          "ct": None, "gt": None, "strip": {}})
+                dt = min(HIST_STEP * 3, t - last_t[k]) if k in last_t else HIST_STEP
+                last_t[k] = t
+                st["min"] += dt
+                if r[0] in HIST_COUNTED:
+                    st["counted"] += dt
+                if r[0] == "d":
+                    st["down"] += dt
+                elif r[0] == "n":
+                    st["nosig"] += dt
+                elif r[0] == "w":
+                    st["warn"] += dt
+                if r[1] is not None:
+                    st["ms"].append(r[1])
+                for key, i in (("cpu", 2), ("ct", 3), ("gt", 4)):
+                    if r[i] is not None and (st[key] is None or r[i] > st[key]):
+                        st[key] = r[i]
+                b = min(119, int((t - t0) * 120 // max(1, t1 - t0)))
+                st["strip"][b] = _hist_worse(r[0], st["strip"].get(b, "p")) if b in st["strip"] else r[0]
+        # incidents: DOWN -> UP and NOSIG -> SIGOK per device
+        incidents, open_ = [], {}
+        notes, maint = [], []
+        for e in sorted(events, key=lambda e: e["ts"]):
+            k = e.get("id")
+            if k is None and e["kind"] == "INFO" and (e.get("detail") or "").startswith("Maintenance"):
+                maint.append(e)
+                continue
+            if k is None and e["kind"] == "DOWN" and (e.get("detail") or "").startswith("NO DEVICE ANSWERS"):
+                if open_.get("net") is None:
+                    open_["net"] = {"id": None, "name": "Show Monitor's own network", "kind": "network lost", "start": e["ts"],
+                                    "end": None, "detail": e["detail"].split(": ", 1)[-1], "end_detail": ""}
+                    incidents.append(open_["net"])
+                continue
+            if k is None and e["kind"] == "UP" and (e.get("detail") or "").startswith("Network back"):
+                item = open_.pop("net", None)
+                if item:
+                    item["end"], item["end_detail"] = e["ts"], e["detail"]
+                continue
+            if k not in keep:
+                continue
+            kind = e["kind"]
+            if kind in ("DOWN", "NOSIG") and (e.get("m") or e.get("n")):
+                open_.setdefault((k, kind), None)      # dropped during maintenance: not an incident
+                continue
+            if kind in ("DOWN", "NOSIG"):
+                if open_.get((k, kind)) is None:
+                    item = {"id": k, "name": e["name"], "kind": ("offline at start" if (e.get("detail") or "").startswith("not answering since")
+                                                                 else "offline") if kind == "DOWN" else "no signal",
+                            "start": e["ts"], "end": None, "detail": e["detail"], "end_detail": ""}
+                    open_[(k, kind)] = item
+                    incidents.append(item)
+            elif kind in ("UP", "SIGOK"):
+                item = open_.pop((k, "DOWN" if kind == "UP" else "NOSIG"), None)
+                if item:
+                    item["end"], item["end_detail"] = e["ts"], e["detail"]
+            elif kind == "INFO" and HIST_INFO_RE.search(e["detail"] or ""):
+                notes.append(e)
+        devs = []
+        for k, st in stats.items():
+            nm = cur_info.get(k) or (names.get(k) or [k, "", ""])[:3]
+            av = round(100.0 * (st["counted"] - st["down"]) / st["counted"], 2) if st["counted"] else None
+            devs.append({"id": k, "name": nm[0], "group": nm[1], "host": nm[2], "monitored": st["min"], "counted": st["counted"],
+                         "down": st["down"], "nosig": st["nosig"], "warn": st["warn"], "availability": av,
+                         "drops": sum(1 for i in incidents if i["id"] == k and i["kind"] == "offline"),
+                         "sig_issues": sum(1 for i in incidents if i["id"] == k and i["kind"] == "no signal"),
+                         "ping": round(sum(st["ms"]) / len(st["ms"]), 1) if st["ms"] else None,
+                         "ping_max": max(st["ms"]) if st["ms"] else None,
+                         "cpu_max": st["cpu"], "cpu_temp_max": st["ct"], "gpu_temp_max": st["gt"],
+                         "strip": "".join(st["strip"].get(b, "-") for b in range(120))})
+        rank = {d: i for i, d in enumerate(current)}
+        devs.sort(key=lambda d: (group_order.index(d["group"]) if d["group"] in group_order else len(group_order), rank.get(d["id"], 1e9), d["name"].lower()))
+        counted = sum(d["counted"] for d in devs)
+        down = sum(d["down"] for d in devs)
+        return {"show": show, "from": t0, "to": t1, "devices": devs, "incidents": incidents, "notes": notes[-60:], "maint": maint[-40:],
+                "availability": round(100.0 * (counted - down) / counted, 2) if counted else None,
+                "downtime": down, "samples": len(samples),
+                "first": samples[0][0] if samples else None, "last": samples[-1][0] if samples else None}
+
+
+REPORT_CSS = """
+:root { --ink:#11161D; --muted:#5B6575; --line:#D9DEE5; --up:#1FA055; --warn:#E09400; --down:#D93636; --nosig:#D9448C; --off:#9AA3B1; }
+* { box-sizing: border-box; }
+body { margin: 0; background: #EEF1F5; color: var(--ink); font: 13px/1.45 -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; }
+.page { max-width: 1000px; margin: 18px auto; overflow: hidden; background: #fff; padding: 28px 34px; border-radius: 10px; box-shadow: 0 2px 14px rgba(0,0,0,.08); }
+.bar { max-width: 1000px; margin: 14px auto 0; display: flex; gap: 8px; justify-content: flex-end; padding: 0 4px; }
+.bar button { font: inherit; padding: 8px 14px; border-radius: 8px; border: 1px solid #B8C0CC; background: #fff; cursor: pointer; }
+.bar button.primary { background: #2D6BE4; color: #fff; border-color: #2D6BE4; }
+h1 { font-size: 22px; margin: 0 0 2px; }
+h2 { font-size: 15px; margin: 22px 0 8px; padding-bottom: 4px; border-bottom: 2px solid var(--ink); }
+.sub { color: var(--muted); }
+.kpis { display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; margin: 18px 0 6px; }
+.kpi { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
+.kpi b { display: block; font-size: 20px; }
+.kpi span { color: var(--muted); font-size: 11.5px; }
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; padding: 5px 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { font-size: 11px; text-transform: uppercase; letter-spacing: .03em; color: var(--muted); font-weight: 600; }
+td.n, th.n { text-align: right; white-space: nowrap; }
+tr.grp td { background: #F4F6F9; font-weight: 700; padding-top: 7px; }
+.strip { display: flex; height: 12px; width: 100%; min-width: 120px; border-radius: 2px; overflow: hidden; background: #F1F3F6; }
+.strip i { flex: 1; }
+.c-u { background: var(--up); } .c-w { background: var(--warn); } .c-d { background: var(--down); } .c-n { background: var(--nosig); }
+.c-s, .c-o, .c-b, .c-m { background: var(--off); } .c-r { background: #4C7DDB; } .c-p, .c-x { background: #DADFE6; } .c-z { background: transparent; }
+.tw { overflow-x: auto; }
+.good { color: var(--up); font-weight: 700; } .bad { color: var(--down); font-weight: 700; } .meh { color: var(--warn); font-weight: 700; }
+.legend { color: var(--muted); font-size: 11.5px; margin-top: 6px; display: flex; gap: 12px; flex-wrap: wrap; }
+.legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
+.notes { border: 1px dashed #B8C0CC; border-radius: 8px; min-height: 64px; padding: 10px 12px; white-space: pre-wrap; }
+.notes:empty::before { content: attr(data-ph); color: #9AA3B1; }
+.foot { margin-top: 22px; color: var(--muted); font-size: 11px; display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.empty { color: var(--muted); padding: 8px 0; }
+@media (max-width: 860px) { .page { padding: 18px 16px; margin: 8px; } .kpis { grid-template-columns: repeat(3, 1fr); } }
+@media (max-width: 700px) { .page { padding: 18px 14px; margin: 8px; } .kpis { grid-template-columns: repeat(2, 1fr); } .hide-sm { display: none; } }
+@media print {
+  body { background: #fff; } .bar { display: none; } .page { box-shadow: none; margin: 0; max-width: none; padding: 0; border-radius: 0; }
+  .notes { border-color: #ccc; } .notes:empty { display: none; } h2 { break-after: avoid; } tr { break-inside: avoid; }
+  * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+}
+"""
+
+
+def _rep_dur(sec):
+    sec = int(sec or 0)
+    if sec < 60:
+        return "%d s" % sec if sec else "0"
+    m = sec // 60
+    if m < 60:
+        return "%d min" % m
+    h, m = divmod(m, 60)
+    if h < 48:
+        return "%d h %02d min" % (h, m)
+    return "%d days %d h" % divmod(h, 24)
+
+
+def report_html(data):
+    esc = html_escape
+    t0, t1 = data["from"], data["to"]
+
+    def when(ts, with_day=None):
+        dt = datetime.fromtimestamp(ts)
+        multi = datetime.fromtimestamp(t0).date() != datetime.fromtimestamp(t1).date()
+        return dt.strftime("%a %d %b %H:%M" if (with_day if with_day is not None else multi) else "%H:%M")
+
+    offset = -(time.altzone if time.localtime().tm_isdst > 0 else time.timezone) // 60
+    tz = "UTC%+03d:%02d" % (offset // 60, abs(offset) % 60) if offset % 60 else "UTC%+d" % (offset // 60)
+    av = data["availability"]
+    cls = (lambda v: "good" if v is None or v >= 99.9 else "meh" if v >= 99 else "bad")
+    devs = data["devices"]
+    inc = data["incidents"]
+    longest = max(((i["end"] or t1) - i["start"] for i in inc if i["kind"] == "offline"), default=0)
+    out = ['<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">',
+           "<title>%s - show report</title><style>%s</style></head><body>" % (esc(data["show"]), REPORT_CSS),
+           '<div class="bar"><button type="button" onclick="history.length>1?history.back():window.close()">Close</button>'
+           '<button type="button" class="primary" onclick="window.print()">Print / save as PDF</button></div><div class="page">',
+           "<h1>%s</h1>" % esc(data["show"]),
+           '<div class="sub">Show report · %s → %s (%s, venue time)</div>' % (esc(when(t0, True)), esc(when(t1, True)), esc(tz))]
+    if not data["samples"]:
+        out.append('<p class="empty">Nothing was recorded in this time. History starts when Show Monitor v1.19 or newer runs; '
+                   "pick a time when it was running.</p>")
+    out.append('<div class="kpis">'
+               '<div class="kpi"><b class="%s">%s</b><span>availability (all devices)</span></div>' % (cls(av), "%.2f %%" % av if av is not None else "–") +
+               '<div class="kpi"><b>%d</b><span>devices monitored</span></div>' % len(devs) +
+               '<div class="kpi"><b class="%s">%d</b><span>times a device went offline</span></div>' % ("bad" if any(i["kind"] == "offline" for i in inc) else "good",
+                                                                                                     sum(1 for i in inc if i["kind"] == "offline")) +
+               '<div class="kpi"><b>%s</b><span>total device downtime</span></div>' % esc(_rep_dur(data["downtime"])) +
+               '<div class="kpi"><b>%s</b><span>longest outage</span></div></div>' % esc(_rep_dur(longest)))
+    if data["first"] and (data["first"] - t0 > 900 or t1 - data["last"] > 900):
+        out.append('<div class="sub">Recorded from %s to %s.</div>' % (esc(when(data["first"], True)), esc(when(data["last"], True))))
+    out.append('<h2>Notes</h2><div class="notes" contenteditable="true" data-ph="Click here to add notes for the client before printing '
+               '(what was fixed, changes made, recommendations)…"></div>')
+    # devices
+    out.append("<h2>Devices</h2>")
+    if devs:
+        out.append('<div class="tw"><table><thead><tr><th>Device</th><th class="hide-sm">Address</th><th class="n">Available</th><th class="n">Offline</th>'
+                   '<th class="n hide-sm">Drops</th><th class="n hide-sm">No signal</th><th class="n hide-sm">Ping</th>'
+                   '<th class="n hide-sm">Hottest</th><th style="width:28%%">%s → %s</th></tr></thead><tbody>' % (esc(when(t0)), esc(when(t1))))
+        group = None
+        for d in devs:
+            if d["group"] != group:
+                group = d["group"]
+                out.append('<tr class="grp"><td colspan="9">%s</td></tr>' % esc(group or "Other"))
+            hot = max([v for v in (d["cpu_temp_max"], d["gpu_temp_max"]) if v is not None], default=None)
+            out.append("<tr><td>%s</td><td class='hide-sm'>%s</td><td class='n %s'>%s</td><td class='n'>%s</td><td class='n hide-sm'>%s</td>"
+                       "<td class='n hide-sm'>%s</td><td class='n hide-sm'>%s</td><td class='n hide-sm'>%s</td><td><div class='strip'>%s</div></td></tr>" % (
+                           esc(d["name"]), esc(d["host"]), cls(d["availability"]),
+                           "%.2f %%" % d["availability"] if d["availability"] is not None else "–",
+                           esc(_rep_dur(d["down"])) if d["down"] else "–", d["drops"] or "–",
+                           esc(_rep_dur(d["nosig"])) if d["nosig"] else "–",
+                           "%s ms" % d["ping"] if d["ping"] is not None else "–",
+                           "%d °C" % round(hot) if hot is not None else "–",
+                           "".join('<i class="c-%s"></i>' % ("z" if c == "-" else c) for c in d["strip"])))
+        out.append("</tbody></table></div>")
+        out.append('<div class="legend"><span><i class="c-u"></i>online</span><span><i class="c-w"></i>unstable</span><span><i class="c-d"></i>offline</span>'
+                   '<span><i class="c-n"></i>no signal / audio / program</span><span><i class="c-s"></i>switched off / starting</span>'
+                   '<span><i class="c-r"></i>maintenance</span><span><i class="c-p"></i>paused</span><span>blank = Show Monitor wasn\'t running</span></div>')
+        out.append('<div class="legend">Available = time online ÷ time it should have been on (switched off, paused, starting and maintenance times don\'t count).</div>')
+    else:
+        out.append('<p class="empty">No devices recorded in this time.</p>')
+    # incidents
+    out.append("<h2>Incidents</h2>")
+    if inc:
+        out.append('<div class="tw"><table><thead><tr><th>Started</th><th>Device</th><th>What happened</th><th>Back</th><th class="n">Lasted</th></tr></thead><tbody>')
+        for i in inc:
+            out.append("<tr><td>%s</td><td>%s</td><td>%s%s</td><td>%s</td><td class='n'>%s</td></tr>" % (
+                esc(when(i["start"])), esc(i["name"]), "<b>%s</b> · " % esc(i["kind"].upper()), esc(i["detail"]),
+                esc(when(i["end"])) if i["end"] else "<span class='bad'>not back by the end</span>",
+                esc(_rep_dur((i["end"] or t1) - i["start"]))))
+        out.append("</tbody></table></div>")
+    else:
+        out.append('<p class="empty good">No device went offline and no signal was lost.</p>' if data["samples"] else '<p class="empty">–</p>')
+    if data["maint"]:
+        out.append('<h2>Maintenance / rehearsal</h2><div class="tw"><table><tbody>')
+        for e in data["maint"]:
+            out.append("<tr><td style='width:120px'>%s</td><td>%s</td></tr>" % (esc(when(e["ts"])), esc(e.get("detail") or "")))
+        out.append("</tbody></table></div>")
+    if data["notes"]:
+        out.append('<h2>Warnings</h2><div class="tw"><table><tbody>')
+        for e in data["notes"]:
+            out.append("<tr><td style='width:120px'>%s</td><td style='width:200px'>%s</td><td>%s</td></tr>" % (
+                esc(when(e["ts"])), esc(e.get("name") or ""), esc(e.get("detail") or "")))
+        out.append("</tbody></table></div>")
+    out.append('<div class="foot"><span>Made by Show Monitor v%s · checked every few seconds, recorded every minute</span><span>Printed %s</span></div>'
+               % (APP_VERSION, esc(datetime.now().strftime("%d %b %Y %H:%M"))))
+    out.append("</div></body></html>")
+    return "".join(out)
+
+
+# --------------------------------------------------------------------------- #
+#  Network scan (ping sweep) - find what's alive so it can be added in one go
+# --------------------------------------------------------------------------- #
+
+_MAC_RE = re.compile(r"\b([0-9a-fA-F]{1,2}[:-]){5}[0-9a-fA-F]{1,2}\b")
+_IP_RE = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b")
+
+
+def parse_scan_target(text):
+    """'192.168.1.0/24', '192.168.1.10-192.168.1.50', '192.168.1.10-50' or one IP."""
+    text = str(text or "").strip().replace(" ", "")
+    if not text:
+        raise ValidationError("Enter a range to scan, e.g. 192.168.1.0/24")
+    try:
+        if "/" in text:
+            net = ipaddress.ip_network(text, strict=False)
+            if net.version != 4:
+                raise ValidationError("Only IPv4 ranges can be scanned.")
+            if net.num_addresses > MAX_SCAN_HOSTS + 2:
+                raise ValidationError("That range is too big (max %d addresses). Try a /24, e.g. %s/24."
+                                      % (MAX_SCAN_HOSTS, str(net.network_address)))
+            hosts = list(net.hosts()) if net.num_addresses > 2 else list(net)
+        elif "-" in text:
+            first, last = text.split("-", 1)
+            start = ipaddress.IPv4Address(first)
+            if "." not in last:
+                last = first.rsplit(".", 1)[0] + "." + last
+            end = ipaddress.IPv4Address(last)
+            if end < start:
+                start, end = end, start
+            count = int(end) - int(start) + 1
+            if count > MAX_SCAN_HOSTS:
+                raise ValidationError("That range is too big (max %d addresses)." % MAX_SCAN_HOSTS)
+            hosts = [ipaddress.IPv4Address(int(start) + i) for i in range(count)]
+        else:
+            hosts = [ipaddress.IPv4Address(text)]
+    except ValueError:
+        raise ValidationError("Not a valid range. Examples: 192.168.1.0/24 or 192.168.1.10-50")
+    return [str(h) for h in hosts]
+
+
+def read_arp_table():
+    """IP -> MAC from the OS neighbour table (filled in by the ping sweep)."""
+    cmds = [["arp", "-a"]] if (IS_WINDOWS or IS_MAC) else [["ip", "neigh"], ["arp", "-an"]]
+    kwargs = {"creationflags": 0x08000000} if IS_WINDOWS else {}
+    table = {}
+    for cmd in cmds:
+        try:
+            out = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                                 errors="replace", timeout=5, **kwargs).stdout or ""
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        for line in out.splitlines():
+            ip_m, mac_m = _IP_RE.search(line), _MAC_RE.search(line)
+            if not (ip_m and mac_m):
+                continue
+            mac = ":".join(part.zfill(2) for part in re.split("[:-]", mac_m.group(0))).upper()
+            if mac in ("FF:FF:FF:FF:FF:FF", "00:00:00:00:00:00"):
+                continue
+            table[ip_m.group(1)] = mac
+        if table:
+            break
+    return table
+
+
+# ---------- laptop network detection ----------
+
+_SKIP_ADAPTER_RE = re.compile(r"(vEthernet|Loopback|VMware|VirtualBox|Hyper-V|WSL|Bluetooth|Teredo|isatap|docker|br-|veth|utun|awdl|llw|tailscale|ZeroTier)", re.I)
+_net_cache = {"at": 0, "nets": []}
+
+
+def _prefix_from_mask(mask):
+    try:
+        return sum(bin(int(p)).count("1") for p in mask.split("."))
+    except ValueError:
+        return 24
+
+
+def _run_text(cmd, timeout=8):
+    kwargs = {"creationflags": 0x08000000} if IS_WINDOWS else {}
+    try:
+        return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                              errors="replace", timeout=timeout, **kwargs).stdout or ""
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def _windows_networks():
+    nets = []
+    ps = ("Get-NetIPAddress -AddressFamily IPv4 | "
+          "Select-Object IPAddress,PrefixLength,InterfaceAlias | ConvertTo-Json -Compress")
+    out = _run_text(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps], timeout=10).strip()
+    if out:
+        try:
+            data = json.loads(out)
+            for row in (data if isinstance(data, list) else [data]):
+                nets.append((row.get("InterfaceAlias") or "", row.get("IPAddress"), int(row.get("PrefixLength") or 24)))
+        except (ValueError, TypeError, AttributeError):
+            nets = []
+    if nets:
+        return nets
+    # Fallback: ipconfig (works in any Windows language: an IPv4 line, then a 255.x mask line)
+    name, ip = "", None
+    for line in _run_text(["ipconfig"]).splitlines():
+        if line and not line[0].isspace() and line.rstrip().endswith(":"):
+            name, ip = line.strip().rstrip(":"), None
+            continue
+        found = _IP_RE.findall(line)
+        if not found:
+            continue
+        if "IPv4" in line or "IP Address" in line:
+            ip = found[-1]
+        elif ip and found[-1].startswith("255."):
+            nets.append((name, ip, _prefix_from_mask(found[-1])))
+            ip = None
+    return nets
+
+
+def _posix_networks():
+    nets = []
+    out = _run_text(["ip", "-o", "-4", "addr", "show"])
+    for line in out.splitlines():
+        m = re.search(r"^\d+:\s+(\S+)\s+inet\s+(\d+\.\d+\.\d+\.\d+)/(\d+)", line)
+        if m:
+            nets.append((m.group(1), m.group(2), int(m.group(3))))
+    if nets:
+        return nets
+    name = ""
+    for line in _run_text(["ifconfig"]).splitlines():
+        if line and not line[0].isspace():
+            name = line.split(":")[0].split()[0]
+        m = re.search(r"inet (?:addr:)?(\d+\.\d+\.\d+\.\d+).*?(?:netmask|Mask:)\s*(0x[0-9a-fA-F]+|\d+\.\d+\.\d+\.\d+)", line)
+        if m:
+            mask = m.group(2)
+            prefix = bin(int(mask, 16)).count("1") if mask.startswith("0x") else _prefix_from_mask(mask)
+            nets.append((name, m.group(1), prefix))
+    if nets:
+        return nets
+    try:  # last resort on Linux: ask the kernel directly
+        import fcntl
+        import struct as _st
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        for _, ifname in socket.if_nameindex():
+            try:
+                req = _st.pack("256s", ifname[:15].encode())
+                ip = socket.inet_ntoa(fcntl.ioctl(s.fileno(), 0x8915, req)[20:24])     # SIOCGIFADDR
+                mask = socket.inet_ntoa(fcntl.ioctl(s.fileno(), 0x891b, req)[20:24])   # SIOCGIFNETMASK
+                nets.append((ifname, ip, _prefix_from_mask(mask)))
+            except OSError:
+                continue
+        s.close()
+    except (ImportError, OSError, AttributeError):
+        pass
+    return nets
+
+
+def cached_networks():
+    """For the 1-second dashboard poll: never blocks. Refreshes in the background when stale."""
+    if time.time() - _net_cache["at"] > 30 and not _net_cache.get("refreshing"):
+        _net_cache["refreshing"] = True
+
+        def refresh():
+            try:
+                local_networks(max_age=0)
+            finally:
+                _net_cache["refreshing"] = False
+        threading.Thread(target=refresh, daemon=True).start()
+    return [dict(n) for n in _net_cache["nets"]]
+
+
+def local_networks(max_age=30):
+    """Every IPv4 network this computer is on: [{adapter, ip, prefix, cidr, kind, scan, note}]
+    'scan' is the range the auto scan pings (or None, with a note saying why)."""
+    if time.time() - _net_cache["at"] < max_age and _net_cache["nets"]:
+        return [dict(n) for n in _net_cache["nets"]]
+    raw = _windows_networks() if IS_WINDOWS else _posix_networks()
+    result, seen = [], set()
+    for adapter, ip, prefix in raw:
+        try:
+            addr = ipaddress.IPv4Address(ip)
+            net = ipaddress.IPv4Network("%s/%d" % (ip, prefix), strict=False)
+        except (ValueError, TypeError):
+            continue
+        if addr.is_loopback or ip in seen:
+            continue
+        seen.add(ip)
+        item = {"adapter": adapter, "ip": ip, "prefix": prefix, "cidr": str(net), "kind": "lan", "scan": None, "note": ""}
+        if addr.is_link_local:
+            item["kind"] = "link-local"
+            item["note"] = "Link-local (169.254.x.x, usual for Dante without DHCP). Found by listening for announcements."
+        elif _SKIP_ADAPTER_RE.search(adapter or ""):
+            item["kind"] = "virtual"
+            item["note"] = "Virtual adapter, skipped."
+        elif net.num_addresses <= MAX_SCAN_HOSTS + 2:
+            item["scan"] = str(net)
+        else:
+            near = ipaddress.IPv4Network("%s/24" % ip, strict=False)
+            item["scan"] = str(near)
+            item["note"] = "Big network (/%d), so only %s around this laptop is pinged. Scan a wider range by hand if needed." % (prefix, near)
+        result.append(item)
+    _net_cache.update(at=time.time(), nets=result)
+    return [dict(n) for n in result]
+
+
+def ip_in_networks(ip, nets):
+    try:
+        addr = ipaddress.IPv4Address(ip)
+    except ValueError:
+        return False
+    for n in nets:
+        try:
+            if addr in ipaddress.IPv4Network(n["cidr"]):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+# ---------- mDNS / DNS-SD listening (finds gear that announces itself) ----------
+
+MDNS_GROUP = "224.0.0.251"
+MDNS_PORT = 5353
+MDNS_SERVICES = {
+    "_netaudio-arc._udp": "Dante", "_netaudio-cmc._udp": "Dante", "_netaudio-dbc._udp": "Dante",
+    "_netaudio-chan._udp": "Dante", "_http._tcp": "Web UI", "_https._tcp": "Web UI",
+    "_workstation._tcp": "Computer", "_smb._tcp": "Computer", "_device-info._tcp": "",
+    "_ssh._tcp": "SSH", "_osc._udp": "OSC", "_airplay._tcp": "AirPlay", "_raop._tcp": "AirPlay",
+    "_ipp._tcp": "Printer", "_printer._tcp": "Printer", "_ndi._tcp": "NDI", "_rtsp._tcp": "Video stream",
+    "_companion-link._tcp": "Apple device", "_rfb._tcp": "Screen sharing", "_afpovertcp._tcp": "File sharing",
+    "_sftp-ssh._tcp": "SSH", "_apple-mobdev2._tcp": "iPhone/iPad", "_googlecast._tcp": "Cast device",
+}
+
+
+def _dns_qname(name):
+    out = b""
+    for label in name.strip(".").split("."):
+        raw = label.encode("utf-8")[:63]
+        out += bytes([len(raw)]) + raw
+    return out + b"\x00"
+
+
+def build_mdns_query(names, qtype=12):
+    """A multicast DNS query (PTR by default) for several names at once."""
+    import struct
+    header = struct.pack("!6H", 0, 0, len(names), 0, 0, 0)
+    return header + b"".join(_dns_qname(n) + struct.pack("!HH", qtype, 1) for n in names)
+
+
+def _read_dns_name(data, off):
+    labels, end, jumps = [], None, 0
+    while True:
+        if off >= len(data):
+            raise ValueError("name runs past packet")
+        length = data[off]
+        if length == 0:
+            off += 1
+            break
+        if length & 0xC0 == 0xC0:
+            if off + 1 >= len(data) or jumps > 20:
+                raise ValueError("bad pointer")
+            if end is None:
+                end = off + 2
+            off = ((length & 0x3F) << 8) | data[off + 1]
+            jumps += 1
+            continue
+        off += 1
+        labels.append(data[off:off + length].decode("utf-8", "replace"))
+        off += length
+    return ".".join(labels), (end if end is not None else off)
+
+
+def parse_mdns_packet(data):
+    """Return a list of (type, name, value) for A, PTR and SRV records."""
+    import struct
+    if len(data) < 12:
+        return []
+    qd, an, ns, ar = struct.unpack("!4H", data[4:12])
+    off, records = 12, []
+    try:
+        for _ in range(qd):
+            _, off = _read_dns_name(data, off)
+            off += 4
+        for _ in range(an + ns + ar):
+            name, off = _read_dns_name(data, off)
+            if off + 10 > len(data):
+                break
+            rtype, _rclass, _ttl, rdlen = struct.unpack("!HHIH", data[off:off + 10])
+            off += 10
+            rdata = off
+            off += rdlen
+            if off > len(data):
+                break
+            if rtype == 1 and rdlen == 4:
+                records.append(("A", name, socket.inet_ntoa(data[rdata:rdata + 4])))
+            elif rtype == 12:
+                records.append(("PTR", name, _read_dns_name(data, rdata)[0]))
+            elif rtype == 33 and rdlen >= 7:
+                port = struct.unpack("!H", data[rdata + 4:rdata + 6])[0]
+                records.append(("SRV", name, (_read_dns_name(data, rdata + 6)[0], port)))
+            elif rtype == 16:
+                strings, i = [], rdata
+                while i < off:
+                    ln = data[i]
+                    strings.append(data[i + 1:i + 1 + ln].decode("utf-8", "replace"))
+                    i += 1 + ln
+                records.append(("TXT", name, strings))
+    except (ValueError, IndexError, struct.error):
+        pass
+    return records
+
+
+def _service_of(instance):
+    """'FOH-Rio._netaudio-arc._udp.local' -> ('FOH-Rio', '_netaudio-arc._udp')"""
+    parts = instance.split(".")
+    for i in range(len(parts) - 2):
+        if parts[i].startswith("_") and parts[i + 1] in ("_tcp", "_udp"):
+            return ".".join(parts[:i]), parts[i] + "." + parts[i + 1]
+    return instance, ""
+
+
+def mdns_reverse(ips, interface_ips, wait=2.0):
+    """Ask 'who is 192.168.1.23?' over mDNS. iPhones, iPads and Macs answer with their name
+    (e.g. Boss-iPhone.local); Android phones and Windows PCs usually don't."""
+    import select
+    out = {}
+    ips = [ip for ip in ips if not ip.startswith("127.")][:200]
+    if not ips:
+        return out
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("", 0))
+        s.setblocking(False)
+    except OSError:
+        return out
+    try:
+        names = [".".join(reversed(ip.split("."))) + ".in-addr.arpa" for ip in ips]
+        for i in range(0, len(names), 12):
+            packet = build_mdns_query(names[i:i + 12])
+            for iface in interface_ips or [None]:
+                try:
+                    if iface:
+                        s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(iface))
+                    s.sendto(packet, (MDNS_GROUP, MDNS_PORT))
+                except OSError:
+                    pass
+        deadline = time.time() + wait
+        while time.time() < deadline:
+            try:
+                ready, _, _ = select.select([s], [], [], 0.2)
+            except (OSError, ValueError):
+                break
+            if not ready:
+                continue
+            try:
+                data, _addr = s.recvfrom(9000)
+            except OSError:
+                continue
+            for rtype, name, value in parse_mdns_packet(data):
+                if rtype == "PTR" and name.lower().endswith(".in-addr.arpa"):
+                    parts = name.split(".")[:4]
+                    if len(parts) == 4:
+                        ip = ".".join(reversed(parts))
+                        host = value[:-6] if value.lower().endswith(".local") else value
+                        out[ip] = host[:60]
+    finally:
+        s.close()
+    return out
+
+
+def mdns_discover(interface_ips, duration=4.0, cancelled=lambda: False):
+    """Ask the network who's there via mDNS and listen. Works across IP ranges on the same
+    physical network/VLAN, because answers are multicast to everyone on the link.
+    Returns ({ip: {"names": set, "services": set, "dante": str}}, status_text)."""
+    devices, status = {}, "ok"
+    own = set(interface_ips)
+    socks = []
+    listener = None
+    try:
+        listener = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if hasattr(socket, "SO_REUSEPORT"):
+            try:
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+            except OSError:
+                pass
+        listener.bind(("", MDNS_PORT))
+        joined = 0
+        for ip in interface_ips or ["0.0.0.0"]:
+            try:
+                listener.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP,
+                                    socket.inet_aton(MDNS_GROUP) + socket.inet_aton(ip))
+                joined += 1
+            except OSError:
+                pass
+        if not joined:
+            listener.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP,
+                                socket.inet_aton(MDNS_GROUP) + socket.inet_aton("0.0.0.0"))
+        listener.setblocking(False)
+        socks.append(listener)
+    except OSError as exc:
+        status = "limited (port 5353 busy: %s) - only devices in this laptop's range can answer" % exc
+        if listener:
+            listener.close()
+        listener = None
+    try:  # extra socket on a random port: devices answer it directly (same range only)
+        oneshot = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+        oneshot.bind(("", 0))
+        oneshot.setblocking(False)
+        socks.append(oneshot)
+    except OSError:
+        oneshot = None
+    if not socks:
+        return devices, "unavailable"
+
+    def send(names):
+        packet = build_mdns_query(names)
+        for ip in interface_ips or [None]:
+            for s in (listener, oneshot):
+                if s is None:
+                    continue
+                try:
+                    if ip:
+                        s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(ip))
+                    s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 255)
+                    s.sendto(packet, (MDNS_GROUP, MDNS_PORT))
+                except OSError:
+                    pass
+
+    base = ["_services._dns-sd._udp.local"] + [t + ".local" for t in MDNS_SERVICES]
+    queried = set(base)
+    send(base[:9])
+    send(base[9:])
+    import select
+    started, resent = time.time(), False
+    while time.time() - started < duration and not cancelled():
+        if not resent and time.time() - started > 1.2:
+            # second round: repeat (packets get lost) + any service types we just learned about
+            learned = set()
+            for info in devices.values():
+                learned |= info["types"]
+            extra = [t + ".local" for t in learned if t + ".local" not in queried]
+            queried |= set(extra)
+            send(base[:9])
+            send(base[9:] + extra[:20])
+            insts = set()
+            for info in devices.values():
+                insts |= info["instances"]
+            if insts:   # ask Macs for their model (MacBook... = laptop)
+                packet = build_mdns_query([i + "._device-info._tcp.local" for i in sorted(insts)[:15]], qtype=16)
+                for ip in interface_ips or [None]:
+                    for sk in (listener, oneshot):
+                        if sk is None:
+                            continue
+                        try:
+                            if ip:
+                                sk.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(ip))
+                            sk.sendto(packet, (MDNS_GROUP, MDNS_PORT))
+                        except OSError:
+                            pass
+            resent = True
+        try:
+            ready, _, _ = select.select(socks, [], [], 0.25)
+        except (OSError, ValueError):
+            break
+        for s in ready:
+            try:
+                data, addr = s.recvfrom(9000)
+            except OSError:
+                continue
+            records = parse_mdns_packet(data)
+            if not records:
+                continue
+            a_records = {}
+            for rtype, name, value in records:
+                if rtype == "A":
+                    a_records.setdefault(name.lower(), set()).add(value)
+            src = addr[0]
+            targets = {src}
+            for ips in a_records.values():
+                targets |= ips
+            for ip in targets:
+                if ip in own or ip.startswith("127."):
+                    continue
+                info = devices.setdefault(ip, {"names": set(), "instances": set(), "services": set(), "types": set(),
+                                               "dante": "", "model": ""})
+                for host, ips in a_records.items():
+                    if ip in ips:
+                        info["names"].add(host[:-6] if host.endswith(".local") else host)
+                for rtype, name, value in records:
+                    if rtype == "TXT" and "_device-info._tcp" in name.lower():
+                        for kv in value:
+                            if kv.lower().startswith("model="):
+                                info["model"] = kv[6:][:60]
+                    if rtype == "PTR":
+                        if name.lower() == "_services._dns-sd._udp.local":
+                            info["types"].add(value.lower().replace(".local", ""))
+                            continue
+                        inst, stype = _service_of(value)
+                        stype = stype.lower()
+                        if stype:
+                            info["types"].add(stype)
+                            label = MDNS_SERVICES.get(stype)
+                            if label:
+                                info["services"].add(label)
+                            if stype == "_netaudio-arc._udp" and inst:
+                                info["dante"] = inst
+                            elif inst and label is not None:
+                                info["instances"].add(inst)
+                    elif rtype == "SRV":
+                        inst, stype = _service_of(name)
+                        stype = stype.lower()
+                        if stype in MDNS_SERVICES and MDNS_SERVICES[stype]:
+                            info["services"].add(MDNS_SERVICES[stype])
+                        if stype == "_netaudio-arc._udp" and inst:
+                            info["dante"] = inst
+                        elif inst and stype in MDNS_SERVICES:
+                            info["instances"].add(inst)
+    for s in socks:
+        try:
+            s.close()
+        except OSError:
+            pass
+    return devices, status
+
+
+# --------------------------------------------------------------------------- #
+#  Device identification - what kind of thing is at this IP? (auto, evidence-based)
+# --------------------------------------------------------------------------- #
+
+ID_PORTS = (22, 80, 135, 139, 443, 445, 548, 554, 3389, 5900, 8000, 8080, 8088, 9990, 9993, 53000, 3040)
+WEB_PORTS = (80, 8080, 8088, 8000, 443)
+# (label, kind, regex) matched against a web page's <title>, Server header and first part of the page.
+WEB_SIGNS = [
+    ("vMix", "software", r"<vmix>|vMix"),
+    ("Bitfocus Companion", "software", r"(?i)bitfocus|<title>[^<]*companion"),
+    ("Resolume", "media", r"(?i)resolume"),
+    ("PIXERA", "media", r"(?i)pixera"),
+    ("WATCHOUT", "media", r"(?i)watchout|dataton"),
+    ("disguise", "media", r"(?i)\bdisguise\b"),
+    ("Hippotizer", "media", r"(?i)hippotizer|green hippo"),
+    ("Millumin", "media", r"(?i)millumin"),
+    ("Hirender", "media", r"(?i)hirender"),
+    ("Supermicro BMC", "bmc", r"(?i)supermicro"),
+    ("Dell iDRAC", "bmc", r"iDRAC"),
+    ("HPE iLO", "bmc", r"\biLO\b|Integrated Lights.Out"),
+    ("IPMI / BMC", "bmc", r"\bIPMI\b|\bBMC\b"),
+    ("NovaStar", "led", r"(?i)novastar"),
+    ("PTZOptics", "camera", r"(?i)ptzoptics"),
+    ("Panasonic PTZ", "camera", r"AW-(?:UE|HE|UN|UR)\d"),
+    ("Sony camera", "camera", r"\b(?:SRG|BRC|FR7)-"),
+    ("BirdDog", "camera", r"(?i)birddog"),
+    ("Lumens", "camera", r"(?i)\blumens\b"),
+    ("AVer", "camera", r"\bAVer\b"),
+    ("Marshall", "camera", r"(?i)marshall"),
+    ("Axis camera", "camera", r"\bAXIS\b"),
+    ("Hikvision", "camera", r"(?i)hikvision"),
+    ("Dahua", "camera", r"(?i)dahua"),
+    ("IP camera", "camera", r"(?i)\bptz\b|ip ?camera|network camera"),
+    ("Blackmagic", "video", r"(?i)blackmagic"),
+    ("Q-SYS", "audio", r"Q-SYS"),
+    ("Yamaha", "audio", r"YAMAHA"),
+    ("NETGEAR", "network", r"NETGEAR"),
+    ("Cisco", "network", r"\bCisco\b"),
+    ("UniFi", "network", r"UniFi|Ubiquiti"),
+    ("Windows web server", "windows", r"Microsoft-IIS|Microsoft-HTTPAPI"),
+]
+MEDIA_NAME_RE = re.compile(r"(pixera|watch ?out|resolume|disguise|(?<![a-z0-9])d3(?![a-z0-9])|hippo|hirender|millumin|qlab|"
+                           r"media.?server|playback|(?<![a-z])vj(?![a-z]))", re.I)
+SERVER_NAME_RE = re.compile(r"(super ?server|(?<![a-z])srv(?![a-z])|server)", re.I)
+LAPTOP_NAME_RE = re.compile(r"(laptop|macbook|notebook)", re.I)
+PHONE_NAME_RE = re.compile(r"(iphone|ipad|android|galaxy|pixel|oneplus|redmi|xiaomi|huawei|honor|oppo|vivo|realme|"
+                           r"poco|nokia|motorola|(?<![a-z])moto|(?<![a-z])sm-[a-z]\d)", re.I)
+VENDOR_HINTS = [
+    (r"(?i)super ?micro", "server_hw"), (r"(?i)\bapple\b", "apple"), (r"(?i)audinate", "dante"),
+    (r"(?i)dell|hewlett|hp inc|lenovo|asustek|micro-star|giga-?byte|intel corporate|liteon|azurewave|quanta|compal|wistron|pegatron", "pc_nic"),
+    (r"(?i)yamaha|shure|sennheiser|allen ?& ?heath|music tribe|behringer|midas|digico|focusrite", "audio"),
+    (r"(?i)epson|panasonic|barco|christie|\bnec\b|sony|optoma|benq|vivitek", "av"),
+    (r"(?i)blackmagic", "video"), (r"(?i)novastar", "led"),
+    (r"(?i)cisco|netgear|ubiquiti|tp-link|aruba|juniper|mikrotik|d-link|zyxel|luminex", "network"),
+]
+# Used only when no IEEE oui.csv is next to the program: a few prefixes that matter here.
+BUILTIN_OUI = {"002590": "Super Micro Computer, Inc.", "0CC47A": "Super Micro Computer, Inc.",
+               "AC1F6B": "Super Micro Computer, Inc.", "003048": "Super Micro Computer, Inc.",
+               "001DC1": "Audinate Pty Ltd"}
+_oui = {"loaded": False, "map": {}, "source": "built-in (small)"}
+
+
+def oui_vendor(mac):
+    """MAC -> manufacturer. Put the IEEE list (oui.csv or oui.txt) next to the program for full coverage."""
+    if not mac:
+        return ""
+    if not _oui["loaded"]:
+        _oui["loaded"] = True
+        for fname in ("oui.csv", "oui.txt"):
+            path = os.path.join(BASE_DIR, fname)
+            if not os.path.exists(path):
+                continue
+            try:
+                with open(path, encoding="utf-8", errors="replace") as fh:
+                    if fname.endswith(".csv"):
+                        for row in csv.reader(fh):
+                            if len(row) >= 3 and re.fullmatch(r"[0-9A-Fa-f]{6}", row[1].strip()):
+                                _oui["map"][row[1].strip().upper()] = row[2].strip()
+                    else:
+                        for line in fh:
+                            m = re.match(r"^([0-9A-F]{2})-([0-9A-F]{2})-([0-9A-F]{2})\s+\(hex\)\s+(.+)$", line.strip(), re.I)
+                            if m:
+                                _oui["map"][(m.group(1) + m.group(2) + m.group(3)).upper()] = m.group(4).strip()
+                if _oui["map"]:
+                    _oui["source"] = fname
+                    break
+            except OSError:
+                pass
+    key = re.sub(r"[^0-9A-Fa-f]", "", mac)[:6].upper()
+    return _oui["map"].get(key) or BUILTIN_OUI.get(key, "")
+
+
+def mac_is_random(mac):
+    """Locally administered (randomised) MAC - phones and laptops on Wi-Fi do this for privacy."""
+    digits = re.sub(r"[^0-9A-Fa-f]", "", mac or "")
+    return len(digits) == 12 and bool(int(digits[1], 16) & 0x2)
+
+
+def _nb_name_query():
+    import struct
+    encoded = b"".join(bytes([0x41 + (c >> 4), 0x41 + (c & 0x0F)]) for c in b"*" + b"\x00" * 15)
+    return struct.pack("!6H", 0x5eed, 0, 1, 0, 0, 0) + b"\x20" + encoded + b"\x00" + struct.pack("!HH", 0x21, 1)
+
+
+def parse_nbstat(data):
+    """NetBIOS node-status reply -> {'name', 'group', 'mac', 'file_server'} (what 'nbtstat -A' shows)."""
+    import struct
+    try:
+        if len(data) < 57:
+            return None
+        off = 12
+        if data[off] & 0xC0 == 0xC0:
+            off += 2
+        else:
+            while data[off] != 0:
+                off += data[off] + 1
+            off += 1
+        rtype, _cls, _ttl, _len = struct.unpack("!HHIH", data[off:off + 10])
+        off += 10
+        if rtype != 0x21:
+            return None
+        count = data[off]
+        off += 1
+        name, group, file_server = "", "", False
+        for _ in range(count):
+            entry = data[off:off + 18]
+            off += 18
+            if len(entry) < 18:
+                break
+            label = entry[:15].decode("latin-1", "replace").strip()
+            suffix, flags = entry[15], struct.unpack("!H", entry[16:18])[0]
+            is_group = bool(flags & 0x8000)
+            if suffix == 0x00 and not is_group and not name:
+                name = label
+            elif suffix == 0x00 and is_group and not group:
+                group = label
+            elif suffix == 0x20:
+                file_server = True
+        mac = ""
+        if off + 6 <= len(data) and any(data[off:off + 6]):
+            mac = ":".join("%02X" % b for b in data[off:off + 6])
+        return {"name": name, "group": group, "mac": mac, "file_server": file_server} if name else None
+    except (IndexError, struct.error):
+        return None
+
+
+def _udp_sweep(ips, port, packet, wait, parse, extra_send=None):
+    """Send one UDP packet to each IP and collect parsed replies by source IP."""
+    import select
+    out = {}
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.bind(("", 0))
+        s.setblocking(False)
+    except OSError:
+        return out
+    try:
+        if extra_send:
+            extra_send(s)
+        for ip in ips:
+            try:
+                s.sendto(packet, (ip, port))
+            except OSError:
+                pass
+        deadline = time.time() + wait
+        while time.time() < deadline:
+            try:
+                ready, _, _ = select.select([s], [], [], 0.2)
+            except (OSError, ValueError):
+                break
+            if not ready:
+                continue
+            try:
+                data, addr = s.recvfrom(9000)
+            except OSError:
+                continue
+            parsed = parse(data)
+            if parsed:
+                if isinstance(parsed, dict) and addr[0] in out and isinstance(out[addr[0]], dict):
+                    merged = out[addr[0]]
+                    for k, v in parsed.items():
+                        if v and not merged.get(k):
+                            merged[k] = v
+                else:
+                    out[addr[0]] = parsed
+    finally:
+        s.close()
+    return out
+
+
+def netbios_sweep(ips, wait=1.5):
+    return _udp_sweep(ips, 137, _nb_name_query(), wait, parse_nbstat)
+
+
+RMCP_PING = bytes([0x06, 0x00, 0xFF, 0x06, 0x00, 0x00, 0x11, 0xBE, 0x80, 0x00, 0x00, 0x00])
+
+
+def rmcp_sweep(ips, wait=1.2):
+    """IPMI/ASF presence ping (UDP 623): server management controllers (BMC) answer with a pong."""
+    def parse(data):
+        return {"bmc": True} if len(data) >= 9 and data[0] == 0x06 and data[3] == 0x06 and data[8] == 0x40 else None
+    return _udp_sweep(ips, 623, RMCP_PING, wait, parse)
+
+
+def ssdp_sweep(iface_ips, ips, wait=2.5):
+    """UPnP discovery: Windows PCs (network discovery on), TVs, NAS, some AV gear answer with a SERVER line."""
+    msg = ("M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\n"
+           "MX: 2\r\nST: ssdp:all\r\n\r\n").encode()
+
+    def multicast(s):
+        try:
+            s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 2)
+        except OSError:
+            pass
+        for ip in iface_ips or [None]:
+            try:
+                if ip:
+                    s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(ip))
+                s.sendto(msg, ("239.255.255.250", 1900))
+            except OSError:
+                pass
+
+    def parse(data):
+        text = data.decode("utf-8", "replace")
+        if not text.upper().startswith(("HTTP/1.1 200", "NOTIFY")):
+            return None
+        headers = {}
+        for line in text.split("\r\n")[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+        return {"server": headers.get("server", "")[:120], "location": headers.get("location", "")[:300]}
+    return _udp_sweep(list(ips)[:256], 1900, msg, wait, parse, extra_send=multicast)
+
+
+def ssdp_describe(location, timeout=2.0):
+    import html as _html
+    if not location.lower().startswith("http://"):
+        return {}
+    try:
+        body = _HTTP_OPENER.open(location, timeout=timeout).read(65536).decode("utf-8", "replace")
+    except Exception:
+        return {}
+
+    def tag(t):
+        m = re.search(r"<%s>\s*([^<]{1,120}?)\s*</%s>" % (t, t), body, re.I)
+        return _html.unescape(m.group(1)) if m else ""
+    return {"friendly": tag("friendlyName"), "maker": tag("manufacturer"), "model": tag("modelName")}
+
+
+def web_fingerprint(ip, port, timeout=2.0):
+    """Look at a device's web page: title, Server header and known product names."""
+    import html as _html
+    scheme = "https" if port == 443 else "http"
+    path = "/api" if port == 8088 else "/"          # vMix serves its API at /api on 8088
+    url = "%s://%s:%d%s" % (scheme, ip, port, path)
+    try:
+        resp = _HTTP_OPENER.open(urllib.request.Request(url, headers={"User-Agent": "ShowMonitor"}), timeout=timeout)
+        code, headers, body = resp.getcode(), resp.headers, resp.read(65536)
+    except urllib.error.HTTPError as exc:
+        code, headers = exc.code, exc.headers
+        try:
+            body = exc.read(16384)
+        except Exception:
+            body = b""
+    except Exception:
+        return None
+    text = body.decode("utf-8", "replace")
+    m = re.search(r"<title[^>]*>(.*?)</title>", text, re.I | re.S)
+    title = _html.unescape(re.sub(r"\s+", " ", m.group(1)).strip())[:100] if m else ""
+    server = (headers.get("Server") if headers else "") or ""
+    hay = " ".join([title, server, text[:6000]])
+    signs = [(label, kind) for label, kind, rx in WEB_SIGNS if re.search(rx, hay)]
+    return {"port": port, "title": title, "server": server[:80], "code": code, "signs": signs}
+
+
+def grab_banner(ip, port, timeout=1.0):
+    try:
+        sock = socket.create_connection((ip, port), timeout=timeout)
+    except OSError:
+        return ""
+    data = b""
+    try:
+        sock.settimeout(0.3)
+        deadline = time.time() + timeout
+        while time.time() < deadline and len(data) < 2048:
+            try:
+                chunk = sock.recv(1024)
+            except socket.timeout:
+                if data:
+                    break
+                continue
+            if not chunk:
+                break
+            data += chunk
+    except OSError:
+        pass
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+    return data.decode("utf-8", "replace")
+
+
+def classify_device(item, ports, nb, ssdp, webs, banners, bmc_ping):
+    """Turn the collected evidence into a type label. Writes kind/os/software/evidence/confidence."""
+    ev, sw, tags = [], [], set()
+
+    def note(text):
+        if text and text not in ev:
+            ev.append(text)
+
+    if nb:
+        tags.add("computer")
+        item["netbios"] = nb["name"]
+        note("Computer name %s%s" % (nb["name"], " · workgroup " + nb["group"] if nb.get("group") else ""))
+        if nb.get("mac") and not item.get("mac"):
+            item["mac"] = nb["mac"]
+    if 445 in ports:
+        tags.add("computer"); note("File sharing (SMB) open")
+    if 135 in ports:
+        tags.add("windows"); note("Windows RPC open")
+    if 3389 in ports:
+        tags |= {"windows", "computer"}; note("Remote Desktop open")
+    if 548 in ports:
+        tags |= {"mac", "computer"}; note("Mac file sharing open")
+    if 5900 in ports:
+        tags.add("computer"); note("Screen sharing (VNC) open")
+    ssh = (banners.get(22) or "").strip()
+    if ssh.startswith("SSH-"):
+        line = ssh.splitlines()[0][:60]
+        note("SSH: " + line)
+        if "Windows" in line:
+            tags |= {"windows", "computer"}
+        elif re.search(r"(?i)ubuntu|debian|raspbian|centos|fedora|red ?hat", line):
+            tags.add("linux")
+        else:
+            tags.add("ssh")
+    if re.search(r"(?i)protocol preamble|videohub", banners.get(9990) or ""):
+        tags.add("video"); sw.append("Blackmagic Videohub"); note("Videohub protocol on port 9990")
+    if re.search(r"(?i)connection info|hyperdeck", banners.get(9993) or ""):
+        tags.add("video"); sw.append("Blackmagic HyperDeck"); note("HyperDeck protocol on port 9993")
+    if 554 in ports:
+        tags.add("rtsp"); note("RTSP video stream (554) open")
+    if 53000 in ports:
+        tags.add("media_maybe"); sw.append("QLab?"); note("Port 53000 open (QLab uses it)")
+    if 3040 in ports:
+        tags.add("media_maybe"); sw.append("WATCHOUT?"); note("Port 3040 open (WATCHOUT displays use it)")
+    for w in webs:
+        note("Web page on port %d: %s" % (w["port"], w["title"] or w["server"] or "HTTP %d" % w["code"]))
+        for label, kind in w["signs"]:
+            if kind == "media":
+                tags |= {"media", "computer"}
+            elif kind == "software":
+                tags.add("computer")
+            elif kind == "windows":
+                tags.add("windows")
+                continue
+            else:
+                tags.add(kind)
+            if label not in sw:
+                sw.append(label)
+    if bmc_ping:
+        tags.add("bmc"); note("Answers IPMI (server management)")
+    if ssdp:
+        srv = ssdp.get("server") or ""
+        if srv:
+            note("UPnP: " + srv[:70])
+            if "Windows" in srv:
+                tags |= {"windows", "computer"}
+        desc = ssdp.get("desc") or {}
+        made = " ".join(x for x in (desc.get("maker"), desc.get("model")) if x)
+        if made:
+            note("UPnP device: " + made)
+            for rx, tag in VENDOR_HINTS:
+                if re.search(rx, made):
+                    tags.add(tag)
+        if desc.get("friendly") and not item.get("name"):
+            item["upnp_name"] = desc["friendly"]
+    model = item.get("model") or ""
+    if model:
+        note("Model: " + model)
+        if re.match(r"(?i)macbook", model):
+            tags |= {"laptop", "mac", "computer"}
+        elif re.match(r"(?i)(imac|macmini|macpro|mac\d)", model):
+            tags |= {"mac", "computer"}
+        elif re.match(r"(?i)(iphone|ipad|ipod|appletv|audioaccessory)", model):
+            tags.add("apple_mobile")
+    services = item.get("services") or []
+    if "Computer" in services or "Screen sharing" in services or "File sharing" in services:
+        tags.add("computer")
+    if "Apple device" in services:
+        tags.add("apple")
+    if "NDI" in services:
+        tags.add("media_maybe"); note("Sends NDI video")
+    if "Dante" in services:
+        tags.add("dante")
+    if "Projector (PJLink)" in services:
+        tags.add("projector")
+    if "Printer" in services:
+        tags.add("printer")
+    vendor = oui_vendor(item.get("mac") or "")
+    if vendor:
+        item["vendor"] = vendor
+        note("Network card made by " + vendor)
+        for rx, tag in VENDOR_HINTS:
+            if re.search(rx, vendor):
+                tags.add(tag)
+    elif mac_is_random(item.get("mac")):
+        tags.add("random_mac"); note("Randomised MAC (Wi-Fi privacy, usually a laptop or phone)")
+    ttl = item.get("ttl")
+    if ttl:
+        if 64 < ttl <= 128:
+            tags.add("ttl128"); note("Ping TTL %d (typical of Windows)" % ttl)
+        elif ttl <= 64:
+            tags.add("ttl64")
+        else:
+            tags.add("ttl255")
+    viewer = VIEWERS.get(item["ip"])
+    if viewer:
+        what, ua_os = describe_user_agent(viewer.get("ua"))
+        if what:
+            note("Opened the dashboard: " + what)
+            if ua_os in ("iOS", "Android"):
+                tags.add("phone_ua")
+                item["phone_model"] = what
+            if ua_os == "Windows":
+                tags |= {"windows", "computer"}
+            if ua_os == "macOS":
+                tags |= {"mac", "computer"}
+            item["ua_os"] = ua_os
+    if item.get("mdns_name"):
+        note("Answers to its name over Bonjour: %s.local" % item["mdns_name"])
+        tags.add("mdns_name")
+    if "iPhone/iPad" in services:
+        tags.add("apple_mobile")
+    if "Cast device" in services:
+        tags.add("cast")
+    names = " ".join(x for x in (item.get("name"), item.get("hostname"), item.get("netbios"), item.get("upnp_name"),
+                                 item.get("mdns_name")) if x)
+    pm = PHONE_NAME_RE.search(names)
+    if pm:
+        tags.add("phone_name"); note("Name says phone/tablet (\"%s\")" % pm.group(1))
+    if re.search(r"(?i)(^|\s)LAPTOP-", names):
+        tags.add("laptop"); note("Windows default laptop name (LAPTOP-…)")
+    elif LAPTOP_NAME_RE.search(names):
+        tags.add("laptop_name"); note("Name says laptop")
+    if re.search(r"(?i)(^|\s)DESKTOP-", names):
+        tags.add("desktop_name"); note("Windows default PC name (DESKTOP-…)")
+    m = MEDIA_NAME_RE.search(names)
+    if m:
+        tags.add("media_name"); note("Name contains \"%s\"" % m.group(1))
+    if SERVER_NAME_RE.search(names):
+        tags.add("server_name")
+
+    computer = bool(tags & {"computer", "windows", "mac"})
+    phone_os = ""
+    if "apple_mobile" in tags or re.search(r"(?i)iphone|ipad", names) or item.get("ua_os") == "iOS":
+        phone_os = "iOS"
+    elif re.search(r"(?i)android|galaxy|pixel|oneplus|redmi|xiaomi|huawei|honor|oppo|vivo|realme|poco|(?<![a-z])sm-[a-z]\d", names) \
+            or item.get("ua_os") == "Android":
+        phone_os = "Android"
+    quiet = not ports and not nb and not webs and not (ssdp or {}).get("server")
+    kind, conf = "", ""
+    if "bmc" in tags:
+        kind, conf = "Server management (BMC)", "high"
+    elif "media" in tags:
+        kind, conf = "Media server", "high"
+    elif ("apple_mobile" in tags or "phone_ua" in tags or ("phone_name" in tags and not computer)):
+        kind = "Phone / tablet"
+        conf = "high" if ("apple_mobile" in tags or "phone_ua" in tags) else "medium"
+        if item.get("phone_model"):
+            item["model"] = item.get("model") or item["phone_model"]
+    elif "random_mac" in tags and "ttl64" in tags and quiet and not computer:
+        if "mdns_name" in tags or "apple" in tags:
+            kind, conf, phone_os = "Phone / tablet", "medium", "iOS"
+            note("Private Wi-Fi address + answers Bonjour, like an iPhone/iPad")
+        else:
+            kind, conf, phone_os = "Phone / tablet", "low", "Android"
+            note("Private Wi-Fi address, no open ports, no Bonjour: usually an Android phone")
+    elif "media_name" in tags and (computer or "linux" in tags):
+        kind, conf = "Media server", "medium"
+    elif "media_maybe" in tags and computer:
+        kind, conf = "Media server", "low"
+    elif "laptop" in tags and (computer or "pc_nic" in tags or "random_mac" in tags):
+        kind, conf = "Laptop", "high" if ("mac" in tags or nb) else "medium"
+    elif "laptop" in tags or ("laptop_name" in tags and computer):
+        kind, conf = "Laptop", "medium"
+    elif "server_hw" in tags:
+        kind, conf = "Server", "medium"
+    elif "server_name" in tags and computer:
+        kind, conf = "Server", "low"
+    elif computer:
+        kind = "Computer"
+        conf = "high" if (nb or "windows" in tags or "mac" in tags) else "medium"
+    elif "media_name" in tags:
+        kind, conf = "Media server", "low"
+    elif "camera" in tags or ("rtsp" in tags and not computer):
+        kind, conf = "Camera", "high" if "camera" in tags else "medium"
+    elif "projector" in tags:
+        kind, conf = "Projector / display", "high"
+    elif "dante" in tags:
+        kind, conf = "Dante device", "high"
+    elif "video" in tags:
+        kind, conf = "Video device", "high"
+    elif "led" in tags:
+        kind, conf = "LED processor", "medium"
+    elif "audio" in tags:
+        kind, conf = "Audio device", "medium"
+    elif "av" in tags:
+        kind, conf = "AV device", "low"
+    elif "network" in tags:
+        kind, conf = "Network device", "medium"
+    elif "printer" in tags:
+        kind, conf = "Printer", "high"
+    elif "cast" in tags:
+        kind, conf = "TV / cast device", "medium"
+    elif "random_mac" in tags:
+        kind, conf = "Phone or laptop (Wi-Fi)", "low"
+    elif "apple" in tags:
+        kind, conf = "Apple device", "medium"
+    elif tags & {"linux", "ssh"}:
+        kind, conf = "Linux / embedded device", "low"
+    os_name = "Windows" if "windows" in tags else "macOS" if "mac" in tags else "Linux" if "linux" in tags else ""
+    if kind == "Phone / tablet":
+        os_name = phone_os or os_name
+    if kind in ("Computer", "Laptop", "Server", "Media server") and not os_name and nb:
+        os_name = "Windows"
+    # put the evidence that decided the type first
+    keys = {"Media server": ("Name contains", "Web page", "Port 53000", "Port 3040", "NDI"),
+            "Phone / tablet": ("dashboard", "phone", "Model", "Bonjour", "Private Wi-Fi"),
+            "Laptop": ("laptop", "Model"), "Server": ("Network card made by", "Name"),
+            "Server management (BMC)": ("IPMI", "Web page"), "Computer": ("Computer name", "Remote Desktop", "UPnP", "Mac")}.get(kind, ())
+    ev.sort(key=lambda e: 0 if any(k.lower() in e.lower() for k in keys) else 1)
+    item.update({"kind": kind, "os": os_name, "software": sw, "evidence": ev[:8], "confidence": conf})
+    return item
+
+
+def identify_devices(items, nets, pool, cancelled=lambda: False, cache=None):
+    """Probe every reachable found device and label it. Re-uses recent results from 'cache'."""
+    from concurrent.futures import wait
+    cache = cache if cache is not None else {}
+    now = time.time()
+    reach = [it for it in items if (it.get("latency") is not None or ip_in_networks(it["ip"], nets))
+             and not it.get("is_self")]
+    todo = []
+    for it in reach:
+        hit = cache.get(it["ip"])
+        if hit and now - hit["at"] < 1800 and (not it.get("mac") or hit.get("mac") in ("", it.get("mac"))):
+            for k in ("kind", "os", "software", "evidence", "confidence", "netbios", "vendor", "upnp_name", "mdns_name", "model"):
+                if k in hit["data"]:
+                    it[k] = hit["data"][k]
+            if hit["data"].get("mac") and not it.get("mac"):
+                it["mac"] = hit["data"]["mac"]
+        else:
+            todo.append(it)
+    ips = [it["ip"] for it in todo][:128]
+    results = {"nb": {}, "ssdp": {}, "bmc": {}}
+    iface_ips = [n["ip"] for n in nets if n.get("kind") != "virtual"]
+
+    def run_nb():
+        results["nb"] = netbios_sweep(ips)
+
+    def run_ssdp():
+        results["ssdp"] = ssdp_sweep(iface_ips, ips)
+
+    def run_bmc():
+        results["bmc"] = rmcp_sweep(ips)
+
+    def run_rev():
+        results["rev"] = mdns_reverse([it["ip"] for it in todo if not it.get("name")], iface_ips)
+    results["rev"] = {}
+    threads = [threading.Thread(target=f, daemon=True) for f in (run_nb, run_ssdp, run_bmc, run_rev)] if ips else []
+    for t in threads:
+        t.start()
+    open_ports = {ip: set() for ip in ips}
+
+    def probe(ip, port):
+        if cancelled():
+            return
+        if tcp_once(ip, port, 350) is not None:
+            open_ports[ip].add(port)
+    futures = [pool.submit(probe, ip, port) for ip in ips for port in ID_PORTS]
+    wait(futures, timeout=12)
+    webs, banners = {ip: [] for ip in ips}, {ip: {} for ip in ips}
+
+    def fp(ip, port):
+        res = web_fingerprint(ip, port)
+        if res:
+            webs[ip].append(res)
+
+    def bn(ip, port):
+        banners[ip][port] = grab_banner(ip, port)
+    futures = []
+    for ip in ips:
+        for port in [p for p in WEB_PORTS if p in open_ports[ip]][:3]:
+            futures.append(pool.submit(fp, ip, port))
+        for port in (22, 9990, 9993):
+            if port in open_ports[ip]:
+                futures.append(pool.submit(bn, ip, port))
+    if futures and not cancelled():
+        wait(futures, timeout=8)
+    for t in threads:
+        t.join(4)
+    ssdp = results["ssdp"]
+    describe = [(ip, info["location"]) for ip, info in ssdp.items() if info.get("location")][:40]
+    desc_futures = {ip: pool.submit(ssdp_describe, loc) for ip, loc in describe}
+    if desc_futures:
+        wait(list(desc_futures.values()), timeout=4)
+    for ip, fut in desc_futures.items():
+        if fut.done():
+            try:
+                ssdp[ip]["desc"] = fut.result()
+            except Exception:
+                pass
+    for it in todo:
+        ip = it["ip"]
+        if results["rev"].get(ip):
+            it["mdns_name"] = results["rev"][ip]
+        classify_device(it, open_ports.get(ip, set()), results["nb"].get(ip), ssdp.get(ip),
+                        webs.get(ip, []), banners.get(ip, {}), bool(results["bmc"].get(ip)))
+        cache[ip] = {"at": now, "mac": it.get("mac", ""),
+                     "data": {k: it.get(k) for k in ("kind", "os", "software", "evidence", "confidence",
+                                                      "netbios", "vendor", "upnp_name", "mac", "mdns_name", "model")}}
+    for it in items:   # devices only heard by announcement (other IP range): classify from what we have
+        if "kind" not in it:
+            classify_device(it, set(), None, None, [], {}, False)
+    return items
+
+
+# ---------- scanner ----------
+
+class Scanner(object):
+    def __init__(self, monitor):
+        self.monitor = monitor
+        self.lock = threading.Lock()
+        self.pool = ThreadPoolExecutor(max_workers=64)  # separate from monitoring
+        self.probe_pool = ThreadPoolExecutor(max_workers=128)
+        self.job = None
+        self.id_cache = {}
+        self.new_devices = {}     # ip -> what auto-detect found that isn't in the device list
+        threading.Thread(target=self._watch_loop, name="auto-detect", daemon=True).start()
+
+    def _watch_loop(self):
+        """Auto-detect: scan + identify every network in the background, so new laptops, media
+        servers etc. show up on the dashboard by themselves."""
+        time.sleep(8)
+        last = 0
+        while not self.monitor.stop_flag.is_set():
+            settings = self.monitor.settings
+            if settings.get("watch_new", True) and time.time() - last >= settings.get("watch_minutes", 5) * 60:
+                with self.lock:
+                    busy = bool(self.job and self.job["running"])
+                if not busy:
+                    try:
+                        self.start(mode="auto", listen=True, identify=True, background=True)
+                        last = time.time()
+                    except ValidationError:
+                        pass
+            time.sleep(5)
+
+    def _update_new_devices(self, job):
+        with self.monitor.lock:
+            hosts = set(d["host"] for d in self.monitor.devices)
+            ignored = set(self.monitor.ignored_ips)
+        own = set(n["ip"] for n in job.get("networks") or [])
+        t = now_ts()
+        with self.lock:
+            for f in job["found"]:
+                ip = f["ip"]
+                if ip in own or ip in hosts or ip in ignored:
+                    self.new_devices.pop(ip, None)
+                    continue
+                entry = self.new_devices.setdefault(ip, {"ip": ip, "first_seen": t})
+                entry.update({"last_seen": t, "name": f.get("name") or f.get("hostname") or f.get("netbios") or "",
+                              "kind": f.get("kind", ""), "os": f.get("os", ""), "software": f.get("software", []),
+                              "reachable": f.get("latency") is not None or ip_in_networks(ip, job.get("networks") or [])})
+
+    def new_devices_list(self):
+        with self.monitor.lock:
+            hosts = set(d["host"] for d in self.monitor.devices)
+            ignored = set(self.monitor.ignored_ips)
+        order = ["Media server", "Server", "Laptop", "Computer", "Server management (BMC)", "Projector / display"]
+        with self.lock:
+            items = [dict(v) for ip, v in self.new_devices.items() if ip not in hosts and ip not in ignored]
+        items.sort(key=lambda x: (order.index(x["kind"]) if x["kind"] in order else 99, x["ip"]))
+        return items[:100]
+
+    def dismiss(self, ips=None):
+        with self.lock:
+            ips = list(self.new_devices) if not ips else [str(i) for i in ips]
+            for ip in ips:
+                self.new_devices.pop(ip, None)
+        with self.monitor.lock:
+            self.monitor.ignored_ips |= set(ips)
+            self.monitor.save()
+        return len(ips)
+
+    def start(self, target=None, timeout_ms=500, mode="range", listen=True, identify=True, background=False):
+        try:
+            timeout_ms = min(3000, max(100, int(timeout_ms)))
+        except (TypeError, ValueError):
+            timeout_ms = 500
+        hosts = None
+        if mode != "auto":
+            hosts = parse_scan_target(target)  # validate before starting
+        if not background:   # a scan you ask for wins over a background auto-detect
+            with self.lock:
+                bg = self.job if (self.job and self.job["running"] and self.job.get("background")) else None
+                if bg:
+                    bg["cancelled"] = True
+            for _ in range(40):
+                if not bg or not bg["running"]:
+                    break
+                time.sleep(0.1)
+        with self.lock:
+            if self.job and self.job["running"]:
+                raise ValidationError("A scan is already running - results in a few seconds.")
+            self.job = {"mode": mode, "target": target if mode != "auto" else "all networks", "ranges": [],
+                        "total": len(hosts or []), "done": 0, "found": [], "running": True, "cancelled": False,
+                        "started": now_ts(), "finished": None, "stage": "preparing",
+                        "listen": bool(listen), "listen_status": "", "networks": [],
+                        "identify": bool(identify), "background": bool(background)}
+            job = self.job
+        threading.Thread(target=self._run, args=(job, hosts, timeout_ms), daemon=True).start()
+        return self.status()
+
+    def cancel(self):
+        with self.lock:
+            if self.job and self.job["running"]:
+                self.job["cancelled"] = True
+
+    def _item(self, job, index, ip):
+        item = index.get(ip)
+        if item is None:
+            item = {"ip": ip, "latency": None, "hostname": "", "name": "", "mac": "", "services": [], "via": []}
+            index[ip] = item
+            job["found"].append(item)
+        return item
+
+    def _run(self, job, hosts, timeout_ms):
+        index = {}
+        try:
+            nets = local_networks()
+            with self.lock:
+                job["networks"] = nets
+            if job["mode"] == "auto":
+                plan, seen = [], set()
+                for n in nets:
+                    if n["scan"] and n["scan"] not in seen:
+                        seen.add(n["scan"])
+                        plan.append(n["scan"])
+                hosts, uniq = [], set()
+                for cidr in plan:
+                    for h in ipaddress.IPv4Network(cidr).hosts():
+                        h = str(h)
+                        if h not in uniq:
+                            uniq.add(h)
+                            hosts.append(h)
+                hosts = hosts[:MAX_SCAN_HOSTS * 4]
+                with self.lock:
+                    job["ranges"] = plan
+                    job["total"] = len(hosts)
+            else:
+                with self.lock:
+                    job["ranges"] = [job["target"]]
+
+            # listen for announcements while the ping sweep runs
+            listen_result = {}
+            listener = None
+            if job["listen"]:
+                iface_ips = [n["ip"] for n in nets if n["kind"] != "virtual"]
+
+                def do_listen():
+                    found, status = mdns_discover(iface_ips, duration=4.0, cancelled=lambda: job["cancelled"])
+                    listen_result["found"], listen_result["status"] = found, status
+                listener = threading.Thread(target=do_listen, daemon=True)
+                listener.start()
+                with self.lock:
+                    job["listen_status"] = "listening"
+
+            with self.lock:
+                job["stage"] = "ping"
+
+            def probe(ip):
+                if job["cancelled"]:
+                    return ip, (None, None)
+                return ip, ping_once(ip, timeout_ms, want_ttl=True)
+
+            for ip, (latency, ttl) in self.pool.map(probe, hosts or []):
+                with self.lock:
+                    job["done"] += 1
+                    if latency is not None:
+                        item = self._item(job, index, ip)
+                        item["latency"] = round(latency, 2)
+                        item["ttl"] = ttl
+                        item["via"].append("ping")
+
+            if listener:
+                listener.join(6)
+                with self.lock:
+                    job["listen_status"] = listen_result.get("status", "no answer")
+                    own = set(n["ip"] for n in nets)
+                    for ip, info in (listen_result.get("found") or {}).items():
+                        if ip in own:
+                            continue
+                        item = self._item(job, index, ip)
+                        if "mdns" not in item["via"]:
+                            item["via"].append("mdns")
+                        item["services"] = sorted(info["services"])
+                        instances = sorted(info.get("instances") or [], key=len)
+                        names = sorted(info["names"], key=len)
+                        item["name"] = info["dante"] or (instances[0] if instances else "") or (names[0] if names else "")
+                        if info.get("model"):
+                            item["model"] = info["model"]
+
+            if index and not job["cancelled"]:
+                with self.lock:
+                    job["stage"] = "names"
+                items = list(index.values())
+
+                def lookup(item):
+                    if item["name"]:
+                        return
+                    try:
+                        name = socket.gethostbyaddr(item["ip"])[0]
+                        if name and name != item["ip"]:
+                            item["hostname"] = name[:-6] if name.endswith(".local") else name.split(".")[0]
+                    except (OSError, UnicodeError):
+                        pass
+                def probe_pj(item):
+                    found = pjlink_probe(item["ip"])
+                    if found:
+                        item["pjlink"] = True
+                        if "Projector (PJLink)" not in item["services"]:
+                            item["services"] = item["services"] + ["Projector (PJLink)"]
+                        if found.get("name") and not item["name"]:
+                            item["name"] = found["name"]
+                futures = [self.pool.submit(lookup, it) for it in items]
+                futures += [self.pool.submit(probe_pj, it) for it in items if it.get("latency") is not None]
+                from concurrent.futures import wait
+                wait(futures, timeout=6)  # don't let slow reverse-DNS hold the result
+                arp = read_arp_table()
+                own = set(n["ip"] for n in nets)
+                with self.lock:
+                    for it in items:
+                        it["mac"] = arp.get(it["ip"], "")
+                        it["is_self"] = it["ip"] in own
+                if job.get("identify") and not job["cancelled"]:
+                    with self.lock:
+                        job["stage"] = "identify"
+                    identify_devices(items, nets, self.probe_pool, cancelled=lambda: job["cancelled"], cache=self.id_cache)
+        except Exception as exc:  # never crash the server because of a scan
+            safe_print("! scan error:", exc)
+        finally:
+            if not job["cancelled"]:
+                try:
+                    self._update_new_devices(job)
+                except Exception as exc:
+                    safe_print("! auto-detect error:", exc)
+            with self.lock:
+                job["running"] = False
+                job["stage"] = "done"
+                job["finished"] = now_ts()
+
+    def status(self):
+        job = None
+        with self.lock:
+            if self.job:
+                job = dict(self.job)
+                job["found"] = [dict(f) for f in self.job["found"]]
+        if job is None:
+            return {"running": False, "total": 0, "done": 0, "found": [], "networks": local_networks(), "ranges": []}
+        nets = job.get("networks") or local_networks()
+        job["networks"] = nets
+        own = set(n["ip"] for n in nets)
+        with self.monitor.lock:
+            for f in job["found"]:
+                match = next((d for d in self.monitor.devices if d["host"] == f["ip"]), None)
+                f["monitored_as"] = match["name"] if match else ""
+                f["reachable"] = f.get("latency") is not None or ip_in_networks(f["ip"], nets)
+                f["is_self"] = f["ip"] in own
+                f["display"] = f.get("name") or f.get("hostname") or f.get("netbios") or f.get("upnp_name") or f.get("mdns_name") or ""
+        job["found"].sort(key=lambda f: tuple(int(p) for p in f["ip"].split(".")))
+        return job
+
+
+# --------------------------------------------------------------------------- #
+#  HTTP server
+# --------------------------------------------------------------------------- #
+
+_ip_cache = {"at": 0, "ips": []}
+VIEWERS = {}   # ip -> {"ua": browser string, "seen": time} for devices that open the dashboard
+
+
+def describe_user_agent(ua):
+    """Browser string -> ('iPhone', 'iOS') / ('Android phone SM-S918B', 'Android') / ('', '')"""
+    ua = ua or ""
+    if "iPhone" in ua:
+        return "iPhone", "iOS"
+    if "iPad" in ua:
+        return "iPad", "iOS"
+    if "Android" in ua:
+        m = re.search(r"Android [\d.]+; (?:[a-z]{2}-[a-z]{2}; )?([^;)]+?)(?: Build|\))", ua)
+        model = m.group(1).strip() if m else ""
+        if model.upper() == "K":      # newer Chrome hides the model
+            model = ""
+        kind = "Android tablet" if "Mobile" not in ua else "Android phone"
+        return (kind + (" " + model if model else "")), "Android"
+    if "Macintosh" in ua:
+        return "Mac", "macOS"
+    if "Windows" in ua:
+        return "Windows PC", "Windows"
+    return "", ""
+
+
+def local_ipv4_addresses():
+    """All IPv4 addresses of this machine (cached for 15 s)."""
+    if time.time() - _ip_cache["at"] < 15:
+        return list(_ip_cache["ips"])
+    ips = _local_ipv4_addresses()
+    _ip_cache.update(at=time.time(), ips=ips)
+    return list(ips)
+
+
+def _local_ipv4_addresses():
+    found = set()
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            found.add(info[4][0])
+    except OSError:
+        pass
+    for probe in ("10.255.255.255", "192.168.255.255", "172.31.255.255"):
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.connect((probe, 1))
+            found.add(s.getsockname()[0])
+            s.close()
+        except OSError:
+            pass
+    result = []
+    for ip in found:
+        try:
+            addr = ipaddress.ip_address(ip)
+        except ValueError:
+            continue
+        if not addr.is_loopback and not addr.is_link_local and not addr.is_unspecified:
+            result.append(ip)
+    return sorted(result, key=lambda x: tuple(int(p) for p in x.split(".")))
+
+
+
+# --------------------------------------------------------------------------- #
+#  Remote site: alerts (Telegram / email), daily report, watchdog heartbeat,
+#  power schedule. Everything here goes OUT over the venue's internet, so it
+#  works without the VPN.
+# --------------------------------------------------------------------------- #
+
+TELEGRAM_API = os.environ.get("SHOWMON_TELEGRAM_API", "https://api.telegram.org")
+ALERT_DEFAULTS = {
+    "enabled": False,
+    "telegram_token": "", "telegram_chats": "",
+    "ntfy_server": "https://ntfy.sh", "ntfy_topic": "", "ntfy_token": "",
+    "email_enabled": False, "smtp_host": "", "smtp_port": 587, "smtp_security": "starttls",
+    "smtp_user": "", "smtp_password": "", "email_from": "", "email_to": "",
+    "critical_only": False, "send_recovery": True, "send_signal": True, "send_info": True, "send_schedule": True,
+    "batch_seconds": 20, "mute_until": 0, "alert_after_s": 0,
+    "report_enabled": False, "report_times": "09:00",
+    "showreport_enabled": False, "showreport_time": "18:00", "showreport_hours": 24,
+    "heartbeat_url": "", "heartbeat_minutes": 5,
+}
+ALERT_SECRETS = ("telegram_token", "smtp_password", "ntfy_token")
+WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+
+def clean_alerts(data, current):
+    out = dict(current)
+    for key, default in ALERT_DEFAULTS.items():
+        if key not in data or key in ("mute_until",):
+            continue
+        value = data[key]
+        if key in ALERT_SECRETS:
+            if value not in (None, ""):
+                out[key] = str(value).strip()[:300]
+            continue
+        if isinstance(default, bool):
+            out[key] = bool(value)
+        elif isinstance(default, int):
+            try:
+                out[key] = int(value)
+            except (TypeError, ValueError):
+                raise ValidationError("Invalid value for %s." % key)
+        else:
+            out[key] = str(value or "").strip()[:500]
+    for key in ALERT_SECRETS:
+        if data.get("clear_" + key):
+            out[key] = ""
+    out["smtp_port"] = min(65535, max(1, out["smtp_port"]))
+    out["batch_seconds"] = min(300, max(5, out["batch_seconds"]))
+    out["alert_after_s"] = min(900, max(0, out["alert_after_s"]))
+    out["heartbeat_minutes"] = min(60, max(1, out["heartbeat_minutes"]))
+    if out["smtp_security"] not in ("starttls", "ssl", "none"):
+        out["smtp_security"] = "starttls"
+    chats = [c.strip() for c in re.split(r"[,\s]+", out["telegram_chats"]) if c.strip()]
+    for c in chats:
+        if not re.fullmatch(r"-?\d{3,20}|@[A-Za-z0-9_]{4,40}", c):
+            raise ValidationError("Telegram chat ID \"%s\" doesn't look right (numbers, e.g. 123456789 or -100123...)." % c)
+    out["telegram_chats"] = ", ".join(chats)
+    if out["telegram_token"] and not re.fullmatch(r"\d{5,15}:[\w-]{20,80}", out["telegram_token"]):
+        raise ValidationError("That doesn't look like a Telegram bot token (it looks like 123456789:ABC-def...).")
+    parse_times(out["report_times"])     # raises if bad
+    try:
+        one = len(parse_times(out["showreport_time"])) == 1
+    except ValidationError:
+        one = False
+    if not one:
+        raise ValidationError("Show report: one time, like 18:00 (24-hour).")
+    out["showreport_time"] = parse_times(out["showreport_time"])[0]
+    out["showreport_hours"] = min(72, max(1, out["showreport_hours"]))
+    out["ntfy_server"] = (out["ntfy_server"] or "https://ntfy.sh").rstrip("/")
+    if not re.match(r"^https?://[^\s/]+", out["ntfy_server"]):
+        raise ValidationError("The ntfy server must look like https://ntfy.sh")
+    if out["ntfy_topic"]:
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", out["ntfy_topic"]):
+            raise ValidationError("ntfy topic: only letters, numbers, - and _ (max 64).")
+        if len(out["ntfy_topic"]) < 10 and "ntfy.sh" in out["ntfy_server"]:
+            raise ValidationError("Use a longer ntfy topic (10+ characters, press Random): on ntfy.sh the topic name is the password.")
+    if out["heartbeat_url"] and not re.match(r"^https?://", out["heartbeat_url"]):
+        raise ValidationError("The watchdog URL must start with https://")
+    return out
+
+
+def parse_times(text):
+    out = []
+    for part in re.split(r"[,\s]+", text or ""):
+        if not part:
+            continue
+        m = re.fullmatch(r"(\d{1,2})[:.](\d{2})", part)
+        if not m or int(m.group(1)) > 23 or int(m.group(2)) > 59:
+            raise ValidationError("Times must look like 09:00 (24-hour), separated by commas.")
+        out.append("%02d:%02d" % (int(m.group(1)), int(m.group(2))))
+    return sorted(set(out))
+
+
+def clean_schedule(entries):
+    out = []
+    for raw in entries or []:
+        if not isinstance(raw, dict):
+            continue
+        t = parse_times(str(raw.get("time") or ""))
+        if len(t) != 1:
+            raise ValidationError("Each schedule line needs one time, like 09:30.")
+        days = sorted(set(int(d) for d in (raw.get("days") or []) if str(d).isdigit() and 0 <= int(d) <= 6))
+        if not days:
+            raise ValidationError("Pick at least one day for the %s line." % t[0])
+        action = raw.get("action") if raw.get("action") in ("on", "off") else "on"
+        target = str(raw.get("target") or "all")[:4000]
+        if target.startswith("devices:"):          # chosen devices: "devices:id1,id2,..."
+            ids = [i for i in target[8:].split(",") if re.fullmatch(r"[\w-]{1,40}", i)]
+            if not ids:
+                raise ValidationError("The %s line is set to chosen devices, but none are ticked." % t[0])
+            target = "devices:" + ",".join(dict.fromkeys(ids))
+        elif not (target in ("all", "critical") or target.startswith("group:")):
+            target = "all"
+        else:
+            target = target[:60]
+        out.append({"id": str(raw.get("id") or uuid.uuid4().hex[:8])[:16], "time": t[0], "days": days, "action": action,
+                    "target": target, "enabled": bool(raw.get("enabled", True)), "label": str(raw.get("label") or "")[:60]})
+    if len(out) > 50:
+        raise ValidationError("50 schedule lines max.")
+    return sorted(out, key=lambda e: e["time"])
+
+
+def _h(text):
+    return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def http_json(url, payload=None, timeout=15, raw=None, ctype="application/json"):
+    data = raw if raw is not None else json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": ctype, "User-Agent": "ShowMonitor/" + APP_VERSION})
+    opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8") or "{}")
+    except urllib.error.HTTPError as exc:
+        try:
+            body = json.loads(exc.read().decode("utf-8") or "{}")
+        except ValueError:
+            body = {}
+        raise ValueError(body.get("description") or "HTTP %d" % exc.code)
+    except urllib.error.URLError as exc:
+        raise ValueError("no internet connection to %s (%s)" % (urlparse(url).hostname, getattr(exc, "reason", exc)))
+
+
+def telegram_call(token, method, payload=None, timeout=15):
+    if not token:
+        raise ValueError("no Telegram bot token set")
+    reply = http_json("%s/bot%s/%s" % (TELEGRAM_API, token, method), payload or {}, timeout)
+    if not reply.get("ok"):
+        raise ValueError(reply.get("description") or "Telegram refused the request")
+    return reply.get("result")
+
+
+def telegram_document(token, chat, filename, data, caption=""):
+    """Upload a file to a Telegram chat (multipart form, like a browser would)."""
+    if not token:
+        raise ValueError("no Telegram bot token set")
+    boundary = "----showmonitor" + uuid.uuid4().hex
+    parts = []
+    for key, value in (("chat_id", chat), ("caption", caption), ("parse_mode", "HTML")):
+        parts.append(("--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n" % (boundary, key, value)).encode("utf-8"))
+    parts.append(("--%s\r\nContent-Disposition: form-data; name=\"document\"; filename=\"%s\"\r\nContent-Type: text/html\r\n\r\n"
+                  % (boundary, filename.replace('"', "'"))).encode("utf-8") + data + b"\r\n")
+    body = b"".join(parts) + ("--%s--\r\n" % boundary).encode()
+    reply = http_json("%s/bot%s/sendDocument" % (TELEGRAM_API, token), timeout=60, raw=body,
+                      ctype="multipart/form-data; boundary=" + boundary)
+    if not reply.get("ok"):
+        raise ValueError(reply.get("description") or "Telegram refused the file")
+    return reply.get("result")
+
+
+def send_email(cfg, subject, body, attachments=None):
+    import smtplib
+    from email.message import EmailMessage
+    to = [a.strip() for a in re.split(r"[,;\s]+", cfg.get("email_to") or "") if a.strip()]
+    if not cfg.get("smtp_host") or not to:
+        raise ValueError("set the SMTP server and who to send to")
+    msg = EmailMessage()
+    msg["Subject"], msg["From"], msg["To"] = subject, cfg.get("email_from") or cfg.get("smtp_user") or "show-monitor@localhost", ", ".join(to)
+    msg.set_content(body)
+    for fname, data, mime in attachments or []:
+        main, _, sub = mime.partition("/")
+        msg.add_attachment(data, maintype=main, subtype=sub, filename=fname)
+    host, port, sec = cfg["smtp_host"], int(cfg.get("smtp_port") or 587), cfg.get("smtp_security") or "starttls"
+    try:
+        if sec == "ssl":
+            server = smtplib.SMTP_SSL(host, port, timeout=20, context=ssl.create_default_context())
+        else:
+            server = smtplib.SMTP(host, port, timeout=20)
+            if sec == "starttls":
+                server.starttls(context=ssl.create_default_context())
+        try:
+            if cfg.get("smtp_user"):
+                server.login(cfg["smtp_user"], cfg.get("smtp_password") or "")
+            server.send_message(msg)
+        finally:
+            try:
+                server.quit()
+            except Exception:
+                pass
+    except smtplib.SMTPAuthenticationError:
+        raise ValueError("the mail server rejected the login (Gmail: use an App Password, not your normal password)")
+    except (smtplib.SMTPException, OSError, ssl.SSLError) as exc:
+        raise ValueError("email failed: %s" % exc)
+
+
+def _plain(html_text):
+    return re.sub(r"<[^>]+>", "", html_text).replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+
+
+STUCK_LIMIT = int(os.environ.get("SHOWMON_STUCK_LIMIT", "300"))   # s without a finished check round = frozen
+
+
+def stuck_marker(monitor):
+    return os.path.join(os.path.dirname(os.path.abspath(monitor.config_path)), ".stuck")
+
+
+def stuck_guard(monitor, quit=None):
+    """Running as a service (systemd sets INVOCATION_ID, e.g. on the Raspberry Pi): if no check round has finished
+    for 5 min, something inside is frozen (a stuck lock froze Osaka's copy on 9 Oct 2026: no checks, no alerts,
+    process still alive). Note when, and quit: systemd (Restart=always) starts Show Monitor again 5 s later and the
+    new start reports it. A copy started by hand has no one to restart it, so there the guard stays off."""
+    if not os.environ.get("INVOCATION_ID"):
+        return None
+
+    def check():
+        late = time.time() - monitor.round_done
+        if late <= max(STUCK_LIMIT, 20 * float(monitor.settings.get("interval", 2) or 2)):
+            return False
+        try:
+            with open(stuck_marker(monitor), "w") as fh:
+                fh.write(str(int(monitor.round_done)))
+        except OSError:
+            pass
+        safe_print("! Show Monitor has been stuck for %d s - quitting so the service starts it again" % late)
+        (quit or os._exit)(1)
+        return True
+
+    def run():
+        while not check():
+            time.sleep(15)
+    threading.Thread(target=run, name="stuck-guard", daemon=True).start()
+    return check
+
+
+def report_stuck(monitor):
+    """On start: if the last run quit because it was frozen, say so (an INFO with "failed" goes to the alerts)."""
+    path = stuck_marker(monitor)
+    try:
+        with open(path) as fh:
+            since = float(fh.read().strip() or 0)
+    except (OSError, ValueError):
+        return False
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+    when = datetime.fromtimestamp(since).strftime("%d %b %H:%M") if since else "?"
+    with monitor.lock:
+        monitor.add_event("INFO", None, "Show Monitor froze and restarted itself: monitoring failed from %s for %s"
+                          % (when, fmt_duration(max(0, now_ts() - since)) if since else "a while"))
+    return True
+
+
+class Notifier(object):
+    """Sends alerts, the daily report, the watchdog heartbeat, and runs the power schedule."""
+    ICONS = {"DOWN": "🔴", "UP": "🟢", "NOSIG": "🟣", "SIGOK": "🟢", "INFO": "🔸"}
+
+    def __init__(self, monitor, port=8765):
+        self.m, self.port = monitor, port
+        self.lock = threading.Lock()
+        self.pending, self.first_at = [], 0.0
+        self.chats_seen = {}            # chat id -> name (people who messaged the bot)
+        self.status = {"telegram": "", "email": "", "heartbeat": "", "last_alert": 0}
+        self.started = time.time()
+        self.next_heartbeat = 0.0
+        self.done = set()               # report / schedule slots already handled ("2026-10-05 09:30 id")
+        self.startup_sent = False
+        self.offset, self.poll_token = 0, ""
+        self.held = {}                  # (device id, DOWN|NOSIG) -> (due, event): waiting to see if it's only a short drop
+        self.retries = []               # failed sends to try again: {due, tries, channel, fn, first}
+
+    # ----- settings -----
+    def cfg(self):
+        with self.m.lock:
+            return dict(self.m.alerts)
+
+    def muted(self, cfg=None):
+        return (cfg or self.cfg()).get("mute_until", 0) > time.time()
+
+    def mute(self, minutes):
+        with self.m.lock:
+            self.m.alerts["mute_until"] = time.time() + minutes * 60 if minutes > 0 else 0
+        self.m.save()
+        if minutes <= 0:
+            problems = self.problem_lines()
+            self.notify("🔔 Alerts are back on." + ("\n\nRight now:\n" + "\n".join(problems) if problems else "\nNo problems right now."),
+                        "alerts back on", force=True)
+
+    def start(self):
+        for target, name in ((self._loop, "notifier"), (self._telegram_poll, "telegram"), (self._ntfy_listen, "ntfy")):
+            threading.Thread(target=target, name=name, daemon=True).start()
+
+    # ----- events from the monitor (called with the monitor lock held: no network here) -----
+    def on_event(self, ev):
+        cfg = self.m.alerts
+        if not cfg.get("enabled") or self.muted(cfg):
+            return
+        kind, detail = ev["kind"], ev.get("detail") or ""
+        if ev.get("maint") or ev.get("net"):
+            return                     # the device is in maintenance, or the whole network went: no alert per device
+        delay = int(cfg.get("alert_after_s") or 0)
+        dev_id = ev.get("device_id")
+        if dev_id and delay > 0:       # only alert when it stays down: a drop that's back within `delay` s sends nothing
+            pair = {"UP": "DOWN", "SIGOK": "NOSIG"}.get(kind)
+            with self.lock:
+                if kind in ("DOWN", "NOSIG"):
+                    self.held[(dev_id, kind)] = (time.time() + delay, ev)
+                    return
+                if pair and (dev_id, pair) in self.held:
+                    self.held.pop((dev_id, pair))
+                    self.status["short_drops"] = self.status.get("short_drops", 0) + 1
+                    return
+        self._accept(ev, cfg)
+
+    def _accept(self, ev, cfg):
+        """The rest of the filters, then into the next message (call with the monitor lock held)."""
+        kind, detail = ev["kind"], ev.get("detail") or ""
+        is_maint_note = (kind == "INFO" and not ev.get("device_id") and detail.startswith("Maintenance")) or \
+            (not ev.get("device_id") and kind in ("DOWN", "UP") and detail.startswith(("NO DEVICE ANSWERS", "Network back")))
+        if cfg.get("critical_only") and not ev.get("critical") and not is_maint_note:
+            return
+        if kind == "UP" and not is_maint_note and not (cfg.get("send_recovery") and detail.startswith("back online")):
+            return
+        if kind == "NOSIG" and not cfg.get("send_signal"):
+            return
+        if (kind == "NOSIG" and detail.startswith(("PROGRAM STOPPED", "SCREEN MISSING"))) or \
+                (kind == "SIGOK" and detail.startswith("programs and screens OK")):
+            dev = self.m._find(ev.get("device_id")) if ev.get("device_id") else None
+            if not (dev and dev.get("watch_notify", True)):
+                return
+        if (kind == "NOSIG" and detail.startswith("NO AUDIO")) or (kind == "SIGOK" and detail.startswith("audio back")):
+            dev = self.m._find(ev.get("device_id")) if ev.get("device_id") else None
+            if not (dev and dev.get("audio_notify")):
+                return
+        if kind == "SIGOK" and not (cfg.get("send_signal") and cfg.get("send_recovery")):
+            return
+        if kind == "INFO" and not is_maint_note and not (cfg.get("send_info") and re.search(r"projector reports|failed|running hot|almost full", detail)
+                                   and not detail.startswith("schedule")):
+            return
+        with self.lock:
+            if not self.pending:
+                self.first_at = time.time()
+            self.pending.append(ev)
+
+    def _release_held(self):
+        """Drops that lasted longer than alert_after_s: alert now."""
+        now = time.time()
+        with self.lock:
+            due = [k for k, (t, ev) in self.held.items() if t <= now]
+            evs = [self.held.pop(k)[1] for k in due]
+        if evs:
+            cfg = self.cfg()
+            with self.m.lock:
+                for ev in evs:
+                    if cfg.get("enabled") and not self.muted(cfg):
+                        self._accept(ev, cfg)
+
+    RETRY_DELAYS = tuple(int(x) for x in os.environ.get("SHOWMON_RETRY_DELAYS", "60,300,900").split(","))   # 1, 5, 15 min (tests: shorter)
+
+    def _retry_later(self, channel, fn):
+        """fn(first_try_time) sends again (raises ValueError when it fails again)."""
+        with self.lock:
+            self.retries.append({"due": time.time() + self.RETRY_DELAYS[0], "tries": 0, "channel": channel, "fn": fn,
+                                 "first": datetime.now().strftime("%H:%M")})
+            self.retries = self.retries[-50:]
+
+    def _run_retries(self):
+        now = time.time()
+        with self.lock:
+            due = [r for r in self.retries if r["due"] <= now]
+            self.retries = [r for r in self.retries if r["due"] > now]
+        for r in due:
+            threading.Thread(target=self._retry_one, args=(r,), daemon=True).start()
+
+    def _retry_one(self, r):
+        cfg = self.cfg()
+        if not cfg.get("enabled"):
+            return
+        try:
+            r["fn"](r["first"])
+            err = ""
+        except ValueError as exc:
+            err = str(exc)
+        except Exception as exc:          # never let a retry kill anything
+            err = "failed (%s)" % exc
+        stamp = datetime.now().strftime("%H:%M")
+        if not err:
+            self.status[r["channel"]] = "%s sent on a retry (the try at %s failed)" % (stamp, r["first"])
+            return
+        r["tries"] += 1
+        if r["tries"] < len(self.RETRY_DELAYS):
+            r["due"] = time.time() + self.RETRY_DELAYS[r["tries"]]
+            with self.lock:
+                self.retries.append(r)
+            self.status[r["channel"]] = "%s %s (will try again)" % (stamp, err)
+        else:
+            self.status[r["channel"]] = "%s gave up after 4 tries: %s" % (stamp, err)
+
+    def _flush(self):
+        # the monitor lock (cfg) first and never while holding self.lock: a check round holding the monitor lock calls
+        # add_event -> on_event -> _accept -> self.lock. The other order froze Osaka's Show Monitor on 9 Oct 2026.
+        cfg = self.cfg()
+        with self.lock:
+            if not self.pending or time.time() - self.first_at < cfg.get("batch_seconds", 20):
+                return
+            events, self.pending = self.pending[:60], self.pending[60:]
+            if self.pending:
+                self.first_at = time.time()
+        downs = sum(1 for e in events if e["kind"] in ("DOWN", "NOSIG"))
+        ups = sum(1 for e in events if e["kind"] in ("UP", "SIGOK"))
+        head = ("⚠️ %d problem%s" % (downs, "" if downs == 1 else "s") if downs else "") + \
+               (" · " if downs and ups else "") + ("✅ %d back" % ups if ups else "") or "🔸 %d event%s" % (len(events), "" if len(events) == 1 else "s")
+        lines = []
+        for e in events:
+            label = {"DOWN": "OFFLINE", "UP": "BACK", "NOSIG": "NO SIGNAL", "SIGOK": "SIGNAL OK"}.get(e["kind"], "INFO")
+            detail = e.get("detail") or ""
+            if e["kind"] == "NOSIG" and detail.startswith("NO AUDIO"):
+                label = "NO AUDIO"
+            elif e["kind"] == "SIGOK" and detail.startswith("audio back"):
+                label = "AUDIO OK"
+            if not e.get("name"):          # not about one device (network lost / back, maintenance...)
+                label = {"DOWN": "NETWORK", "UP": "NETWORK OK"}.get(e["kind"], label)
+                if detail.startswith("NO DEVICE ANSWERS: "):
+                    detail = "No device answers: " + detail.split(": ", 1)[1]
+                lines.append("%s <b>%s</b> %s" % (self.ICONS.get(e["kind"], "•"), label, _h(detail)))
+                continue
+            lines.append("%s <b>%s</b> %s%s (%s) · %s" % (self.ICONS.get(e["kind"], "•"), label, "★ " if e.get("critical") else "",
+                                                       _h(e["name"]), _h(e["host"]), _h(e.get("detail") or "")))
+        self.notify(head + "\n" + "\n".join(lines), head, level="problem" if downs else "ok")
+
+    # ----- sending -----
+    def site(self):
+        return self.m.show_name or APP_NAME
+
+    def dashboard_line(self):
+        ips = local_ipv4_addresses()
+        return "Dashboard (via VPN): http://%s:%d" % (ips[0], self.port) if ips else ""
+
+    def notify(self, html_text, subject, force=False, level="info", only=None):
+        """Send to every channel that's set up. Returns {"telegram": "ok"/error, "ntfy": ..., "email": ...}.
+        level: problem / ok / info / schedule (sets the phone notification priority and icon)."""
+        cfg = self.cfg()
+        if not force and (not cfg.get("enabled") or self.muted(cfg)):
+            return {}
+        stamp = datetime.now().strftime("%H:%M")
+        text = "<b>%s</b> · %s\n%s" % (_h(self.site()), stamp, html_text)
+        results = {}
+        want = lambda ch: only is None or ch in only
+        if want("telegram") and cfg.get("telegram_token") and cfg.get("telegram_chats"):
+            errs = []
+            for chat in [c.strip() for c in cfg["telegram_chats"].split(",") if c.strip()]:
+                try:
+                    telegram_call(cfg["telegram_token"], "sendMessage",
+                                  {"chat_id": chat, "text": text[:4000], "parse_mode": "HTML", "disable_web_page_preview": True})
+                except ValueError as exc:
+                    errs.append("%s: %s" % (chat, exc))
+                    if subject != "test":
+                        self._retry_later("telegram", lambda first, chat=chat, text=text: telegram_call(
+                            self.cfg()["telegram_token"], "sendMessage",
+                            {"chat_id": chat, "text": ("(Sent late: the try at %s failed.)\n" % first + text)[:4000], "parse_mode": "HTML",
+                             "disable_web_page_preview": True}))
+            results["telegram"] = "; ".join(errs) or "ok"
+        if want("ntfy") and cfg.get("ntfy_topic"):
+            try:
+                self.ntfy_publish(cfg, _plain(subject), _plain(html_text), level)
+                results["ntfy"] = "ok"
+            except ValueError as exc:
+                results["ntfy"] = str(exc)
+                if subject != "test":
+                    self._retry_later("ntfy", lambda first, s=subject, b=html_text, lv=level: self.ntfy_publish(
+                        self.cfg(), _plain(s), "(Sent late: the try at %s failed.)\n" % first + _plain(b), lv))
+        if want("email") and cfg.get("email_enabled"):
+            try:
+                subj = " ".join(re.sub(r"[^\w\s:/()+,.'-]", " ", _plain(subject)).split())
+                body = _plain(text) + "\n\n" + self.dashboard_line()
+                send_email(cfg, "[Show Monitor] %s: %s" % (self.site(), subj), body)
+                results["email"] = "ok"
+            except ValueError as exc:
+                results["email"] = str(exc)
+                if subject != "test":
+                    self._retry_later("email", lambda first, s="[Show Monitor] %s: %s" % (self.site(), subj), b=body: send_email(
+                        self.cfg(), s, "(Sent late: the try at %s failed.)\n\n" % first + b))
+        for ch, res in results.items():
+            self.status[ch] = "%s %s" % (stamp, res if res != "ok" else "sent")
+        if results:
+            self.status["last_alert"] = time.time()
+        return results
+
+    # ----- ntfy: free phone push (app for iPhone / Android, no account) -----
+    def ntfy_publish(self, cfg, title, message, level="info"):
+        server, topic = (cfg.get("ntfy_server") or "https://ntfy.sh").rstrip("/"), cfg.get("ntfy_topic")
+        prio = {"problem": 5, "schedule": 3, "ok": 3, "info": 3}.get(level, 3)
+        if level == "schedule" and "❌" in message:
+            prio = 4
+        tags = {"problem": ["rotating_light"], "ok": ["white_check_mark"], "schedule": ["alarm_clock"]}.get(level, ["clipboard"])
+        cmd_url = "%s/%s-cmd" % (server, topic)
+        auth = {"Authorization": "Bearer " + cfg["ntfy_token"]} if cfg.get("ntfy_token") else {}
+        def button(label, body):
+            b = {"action": "http", "label": label, "url": cmd_url, "method": "POST", "body": body, "clear": False}
+            if auth:
+                b["headers"] = auth
+            return b
+        actions = [button("Status", "status"), button("Unmute" if self.muted(cfg) else "Mute 1 h", "unmute" if self.muted(cfg) else "mute 60")]
+        lines = message.split("\n")
+        if lines and lines[0].strip() == title.strip() and len(lines) > 1:
+            message = "\n".join(lines[1:])          # the title already says it
+        payload = {"topic": topic, "title": ("%s: %s" % (self.site(), title))[:250], "message": message[:3900],
+                   "priority": prio, "tags": tags, "actions": actions}
+        ips = local_ipv4_addresses()
+        if ips:
+            payload["click"] = "http://%s:%d" % (ips[0], self.port)
+        req = urllib.request.Request(server + "/", data=json.dumps(payload).encode("utf-8"),
+                                     headers=dict({"Content-Type": "application/json", "User-Agent": "ShowMonitor/" + APP_VERSION}, **auth))
+        opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+        try:
+            with opener.open(req, timeout=15) as resp:
+                resp.read(500)
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                detail = json.loads(exc.read().decode("utf-8") or "{}").get("error", "")
+            except ValueError:
+                pass
+            raise ValueError("ntfy refused it (HTTP %d%s)" % (exc.code, ": " + detail if detail else ""))
+        except urllib.error.URLError as exc:
+            raise ValueError("no internet connection to %s (%s)" % (urlparse(server).hostname, getattr(exc, "reason", exc)))
+
+    def _ntfy_listen(self):
+        """Taps on the notification buttons (Status / Mute 1 h) arrive on '<topic>-cmd'."""
+        last_id, key = "", None
+        while True:
+            cfg = self.cfg()
+            server, topic = (cfg.get("ntfy_server") or "https://ntfy.sh").rstrip("/"), cfg.get("ntfy_topic")
+            if not topic:
+                time.sleep(5)
+                continue
+            if key != (server, topic):
+                key, last_id = (server, topic), ""
+            url = "%s/%s-cmd/json" % (server, topic) + ("?since=" + last_id if last_id else "")
+            headers = {"User-Agent": "ShowMonitor/" + APP_VERSION}
+            if cfg.get("ntfy_token"):
+                headers["Authorization"] = "Bearer " + cfg["ntfy_token"]
+            try:
+                opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+                with opener.open(urllib.request.Request(url, headers=headers), timeout=120) as resp:
+                    self.status["ntfy_cmd"] = "listening"
+                    for raw in resp:
+                        if self.cfg().get("ntfy_topic") != topic:
+                            break
+                        try:
+                            ev = json.loads(raw.decode("utf-8"))
+                        except ValueError:
+                            continue
+                        if ev.get("event") != "message":
+                            continue
+                        last_id = ev.get("id") or last_id
+                        if ev.get("time") and ev["time"] < time.time() - 120:
+                            continue
+                        self._ntfy_command((ev.get("message") or "").strip().lower())
+            except Exception as exc:
+                self.status["ntfy_cmd"] = "reconnecting: %s" % str(exc)[:100]
+                time.sleep(10)
+
+    def _ntfy_command(self, text):
+        cmd, _, arg = text.lstrip("/").partition(" ")
+        if cmd in ("status", "start"):
+            self.notify(self.status_text(), "status", force=True, only=("ntfy",))
+        elif cmd == "problems":
+            p = self.problem_lines()
+            self.notify("\n".join(p) if p else "✅ No problems right now.", "problems", force=True, only=("ntfy",))
+        elif cmd == "mute":
+            minutes = int(arg) if arg.strip().isdigit() else 60
+            self.mute(minutes)
+            self.notify("🔕 Alerts muted for %d min (until %s)." % (minutes, datetime.fromtimestamp(time.time() + minutes * 60).strftime("%H:%M")),
+                        "muted", force=True, only=("ntfy",))
+        elif cmd == "unmute":
+            self.mute(0)
+
+    # ----- status text (Telegram /status, daily report) -----
+    def problem_lines(self, snap=None):
+        snap = snap or self.m.snapshot()
+        now, out = time.time(), []
+        for d in snap["devices"]:
+            if d["state"] in ("down", "nosignal", "warn"):
+                icon = {"down": "🔴", "nosignal": "🟣", "warn": "🟠"}[d["state"]]
+                what = {"down": "offline", "nosignal": "no signal", "warn": "unstable"}[d["state"]]
+                aud = d.get("audio") or {}
+                if d["state"] == "nosignal" and aud.get("state") == "silent" and not (d.get("signal") or {}).get("state") == "bad":
+                    what = aud.get("text") or "no audio"
+                elif d["state"] == "warn" and aud.get("state") == "loud":
+                    what = aud.get("text") or "too loud"
+                out.append("%s %s%s (%s) %s %s" % (icon, "★ " if d.get("critical") else "", _h(d["name"]), _h(d["host"]), what,
+                                                   fmt_duration(now - (d.get("since") or now))))
+        return out
+
+    def status_text(self, title="Status"):
+        snap = self.m.snapshot()
+        s = snap["summary"]
+        counts = "🟢 %d online · 🔴 %d offline" % (s["up"], s["down"])
+        if s.get("signal_devices"):
+            counts += " · 🟣 %d no signal" % s.get("nosignal", 0)
+        counts += " · ⚪ %d standby/off · ⏸ %d paused" % (s.get("standby", 0) + s.get("off", 0) + s.get("warming", 0) + s.get("starting", 0), s["paused"])
+        problems = self.problem_lines(snap)
+        tz = time.strftime("%Z") or "venue time"
+        lines = ["<b>%s</b> · %s (%s)" % (title, datetime.now().strftime("%a %H:%M"), tz), counts]
+        lines += ["", "<b>Problems:</b>"] + problems[:30] if problems else ["✅ No problems."]
+        with self.m.lock:
+            mt = [v["until"] for k, v in self.m.maint.items() if v["until"] > time.time()]
+        if mt:
+            lines.append("🔧 Maintenance: %d device%s until %s (no alerts for them)" % (len(mt), "" if len(mt) == 1 else "s",
+                                                                                    datetime.fromtimestamp(max(mt)).strftime("%H:%M")))
+        if self.muted():
+            lines.append("🔕 Alerts muted until %s" % datetime.fromtimestamp(self.cfg()["mute_until"]).strftime("%H:%M"))
+        day = time.time() - 86400
+        drops = sum(1 for e in list(self.m.events) if e["ts"] >= day and e["kind"] in ("DOWN", "NOSIG"))
+        lines.append("Last 24 h: %d drop%s · running %s" % (drops, "" if drops == 1 else "s", fmt_duration(time.time() - self.started)))
+        dash = self.dashboard_line()
+        if dash:
+            lines.append(dash)
+        return "\n".join(lines)
+
+    # ----- the post-show report as a file (Telegram document / email attachment) -----
+    def report_summary(self, data):
+        t0, t1 = data["from"], data["to"]
+        multi = datetime.fromtimestamp(t0).date() != datetime.fromtimestamp(t1).date()
+        when = lambda ts: datetime.fromtimestamp(ts).strftime("%a %d %b %H:%M" if multi else "%H:%M")
+        inc = data["incidents"]
+        drops = [i for i in inc if i["kind"] == "offline"]
+        sig = [i for i in inc if i["kind"] == "no signal"]
+        longest = max(((i["end"] or t1) - i["start"] for i in drops), default=0)
+        av = data["availability"]
+        lines = ["📋 <b>Show report</b> · %s → %s" % (datetime.fromtimestamp(t0).strftime("%a %d %b %H:%M"), when(t1))]
+        if not data["samples"]:
+            lines.append("Nothing was recorded in this time (Show Monitor wasn't running).")
+            return "\n".join(lines)
+        lines.append("Availability <b>%s</b> · %d device%s" % ("%.2f %%" % av if av is not None else "-", len(data["devices"]),
+                                                           "" if len(data["devices"]) == 1 else "s"))
+        if drops:
+            lines.append("🔴 %d drop%s · downtime %s · longest %s" % (len(drops), "" if len(drops) == 1 else "s",
+                                                                    _rep_dur(data["downtime"]), _rep_dur(longest)))
+        if sig:
+            lines.append("🟣 %d signal / audio / program issue%s" % (len(sig), "" if len(sig) == 1 else "s"))
+        if inc:
+            lines.append("")
+            for i in inc[:8]:
+                lines.append("• %s %s: %s %s%s" % (when(i["start"]), _h(i["name"]), i["kind"], _rep_dur((i["end"] or t1) - i["start"]),
+                                                  "" if i["end"] else " (not back)"))
+            if len(inc) > 8:
+                lines.append("… +%d more in the file" % (len(inc) - 8))
+        else:
+            lines.append("✅ Nothing went offline, no signal lost.")
+        if data.get("maint"):
+            lines.append("🔧 Maintenance: %d note%s in the report" % (len(data["maint"]), "" if len(data["maint"]) == 1 else "s"))
+        if data.get("notes"):
+            lines.append("⚠️ %d warning%s (hot PCs, port errors...)" % (len(data["notes"]), "" if len(data["notes"]) == 1 else "s"))
+        return "\n".join(lines)
+
+    def send_report(self, t0, t1, force=False, chats=None):
+        """Summary + the full report file to Telegram and email (ntfy: the summary). Returns {channel: "ok" / error}."""
+        hist = self.m.history
+        if hist is None:
+            raise ValueError("History isn't running.")
+        cfg = self.cfg()
+        if not force and not cfg.get("enabled"):
+            return {}
+        data = hist.report_data(t0, t1)
+        page = report_html(data).encode("utf-8")
+        name = re.sub(r"[^\w -]+", "", self.site()).strip()[:60] or "Show"
+        fname = "Show report - %s - %s.html" % (name, datetime.fromtimestamp(t1).strftime("%Y-%m-%d %H%M"))
+        text = "<b>%s</b>\n%s" % (_h(self.site()), self.report_summary(data))
+        results = {}
+        targets = chats if chats is not None else [c.strip() for c in (cfg.get("telegram_chats") or "").split(",") if c.strip()]
+        if cfg.get("telegram_token") and targets:
+            errs = []
+            for chat in targets:
+                try:
+                    telegram_document(cfg["telegram_token"], chat, fname, page, text[:1000])
+                except ValueError as exc:
+                    errs.append("%s: %s" % (chat, exc))
+                    self._retry_later("telegram", lambda first, chat=chat: telegram_document(
+                        self.cfg()["telegram_token"], chat, fname, page, ("(Sent late: the try at %s failed.)\n" % first + text)[:1000]))
+            results["telegram"] = "; ".join(errs) or "ok"
+        if chats is None and cfg.get("ntfy_topic"):
+            try:
+                self.ntfy_publish(cfg, "Show report", _plain(text))
+                results["ntfy"] = "ok"
+            except ValueError as exc:
+                results["ntfy"] = str(exc)
+        if chats is None and cfg.get("email_enabled"):
+            try:
+                rsubj = "[Show Monitor] %s: show report" % " ".join(re.sub(r"[^\w\s:/()+,.'-]", " ", self.site()).split())
+                rbody = _plain(text) + "\n\nThe full report is attached: open it in a browser, then print it or save it as PDF.\n\n" + self.dashboard_line()
+                send_email(cfg, rsubj, rbody, [(fname, page, "text/html")])
+                results["email"] = "ok"
+            except ValueError as exc:
+                results["email"] = str(exc)
+                self._retry_later("email", lambda first: send_email(self.cfg(), rsubj, "(Sent late: the try at %s failed.)\n\n" % first + rbody,
+                                                                    [(fname, page, "text/html")]))
+        stamp = datetime.now().strftime("%H:%M")
+        for ch, res in results.items():
+            self.status[ch] = "%s %s" % (stamp, "report sent" if res == "ok" else res)
+        return results
+
+    # ----- main loop: batches, startup message, heartbeat, report, schedule -----
+    def _loop(self):
+        while True:
+            time.sleep(1)
+            try:
+                self._release_held()
+                self._run_retries()
+                self._flush()
+                cfg = self.cfg()
+                now = time.time()
+                if not self.startup_sent and now - self.started > 45:
+                    self.startup_sent = True
+                    if cfg.get("enabled"):
+                        self.notify("▶️ Show Monitor started (after a restart or power cut?)\n\n" + self.status_text("Status"), "started")
+                if cfg.get("heartbeat_url") and now >= self.next_heartbeat:
+                    self.next_heartbeat = now + cfg.get("heartbeat_minutes", 5) * 60
+                    self.heartbeat(cfg)
+                self._timed(cfg)
+            except Exception as exc:   # never let alerts stop
+                safe_print("! notifier:", exc)
+
+    def heartbeat(self, cfg=None):
+        cfg = cfg or self.cfg()
+        url = cfg.get("heartbeat_url")
+        if not url:
+            return "no watchdog URL set"
+        try:
+            opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+            with opener.open(urllib.request.Request(url, headers={"User-Agent": "ShowMonitor/" + APP_VERSION}), timeout=15) as resp:
+                resp.read(200)
+            self.status["heartbeat"] = datetime.now().strftime("%H:%M") + " ok"
+            return "ok"
+        except Exception as exc:
+            self.status["heartbeat"] = datetime.now().strftime("%H:%M") + " failed: %s" % str(exc)[:120]
+            return str(exc)[:200]
+
+    def _timed(self, cfg):
+        now = datetime.now()
+        hhmm, day = now.strftime("%H:%M"), now.strftime("%Y-%m-%d")
+        if cfg.get("report_enabled") and cfg.get("enabled"):
+            for t in parse_times(cfg.get("report_times") or ""):
+                key = "%s %s report" % (day, t)
+                if t == hhmm and key not in self.done:
+                    self.done.add(key)
+                    self.notify(self.status_text("Daily report"), "daily report")
+        if cfg.get("showreport_enabled") and cfg.get("enabled") and cfg.get("showreport_time") == hhmm:
+            key = "%s %s showreport" % (day, hhmm)
+            if key not in self.done:
+                self.done.add(key)
+                end = time.time()
+                threading.Thread(target=self._send_report_quietly, args=(end - cfg.get("showreport_hours", 24) * 3600, end), daemon=True).start()
+        with self.m.lock:
+            entries = [dict(e) for e in self.m.schedule]
+        for e in entries:
+            key = "%s %s %s" % (day, e["time"], e["id"])
+            if e["enabled"] and e["time"] == hhmm and now.weekday() in e["days"] and key not in self.done:
+                self.done.add(key)
+                threading.Thread(target=self.run_schedule, args=(e,), daemon=True).start()
+        if len(self.done) > 500:
+            self.done = set(k for k in self.done if k.startswith(day))
+
+    def _send_report_quietly(self, t0, t1):
+        try:
+            self.send_report(t0, t1)
+        except Exception as exc:     # never let the report stop the notifier
+            safe_print("! show report:", exc)
+
+    def schedule_targets(self, target):
+        with self.m.lock:
+            devs = [d for d in self.m.devices if d.get("enabled", True)]
+        if target == "critical":
+            devs = [d for d in devs if d.get("critical")]
+        elif target.startswith("group:"):
+            devs = [d for d in devs if d.get("group") == target[6:]]
+        elif target.startswith("devices:"):
+            ids = target[8:].split(",")
+            devs = sorted((d for d in devs if d["id"] in ids), key=lambda d: ids.index(d["id"]))
+        return devs
+
+    def schedule_what(self, target, devs=None):
+        if target == "all":
+            return "everything"
+        if target == "critical":
+            return "critical devices"
+        if target.startswith("devices:"):
+            names = [d["name"] for d in (devs if devs is not None else self.schedule_targets(target))]
+            if not names:
+                return "the chosen devices"
+            return ", ".join(names[:3]) + (" +%d more" % (len(names) - 3) if len(names) > 3 else "")
+        return target[6:]
+
+    def run_schedule(self, entry, manual=False):
+        devs = self.schedule_targets(entry["target"])
+        on = entry["action"] == "on"
+        what = self.schedule_what(entry["target"], devs)
+        if not devs:
+            return {"ok": 0, "failed": [], "message": "no devices in %s" % what}
+        results = self.m.bulk_power([d["id"] for d in devs], on)
+        failed = [(d, results.get(d["id"]) or {}) for d in devs if not (results.get(d["id"]) or {}).get("ok")]
+        msg = "schedule%s: power %s %s - %d ok, %d failed" % (" (run by hand)" if manual else "", "on" if on else "off", what,
+                                                             len(devs) - len(failed), len(failed))
+        with self.m.lock:
+            self.m.add_event("INFO", None, msg)
+        cfg = self.cfg()
+        if cfg.get("send_schedule") or failed:
+            lines = ["⏰ <b>Schedule</b> %s: power %s <b>%s</b> (%d device%s)" % ("run by hand" if manual else entry["time"], "ON" if on else "OFF",
+                                                                                _h(what), len(devs), "" if len(devs) == 1 else "s")]
+            lines += ["❌ %s (%s): %s" % (_h(d["name"]), _h(d["host"]), _h(r.get("message", ""))) for d, r in failed[:20]]
+            if not failed:
+                lines.append("✅ all done")
+            self.notify("\n".join(lines), "schedule power %s %s" % ("on" if on else "off", what), level="schedule")
+        return {"ok": len(devs) - len(failed), "failed": [d["name"] for d, _ in failed], "message": msg}
+
+    # ----- Telegram bot: /status from anywhere, no VPN needed -----
+    def _telegram_poll(self):
+        backoff = 5
+        while True:
+            token = self.cfg().get("telegram_token")
+            if not token:
+                time.sleep(5)
+                continue
+            if token != self.poll_token:
+                self.poll_token, self.offset = token, 0
+            try:
+                updates = telegram_call(token, "getUpdates", {"offset": self.offset, "timeout": 25,
+                                                              "allowed_updates": ["message", "channel_post"]}, timeout=40) or []
+                backoff = 5
+            except ValueError as exc:
+                self.status["telegram_bot"] = str(exc)[:160]
+                time.sleep(backoff)
+                backoff = min(120, backoff * 2)
+                continue
+            for upd in updates:
+                self.offset = max(self.offset, int(upd.get("update_id", 0)) + 1)
+                msg = upd.get("message") or upd.get("channel_post") or {}
+                chat = msg.get("chat") or {}
+                if not chat.get("id"):
+                    continue
+                cid = str(chat["id"])
+                name = chat.get("title") or " ".join(x for x in (chat.get("first_name"), chat.get("last_name")) if x) or chat.get("username") or cid
+                self.chats_seen[cid] = {"id": cid, "name": name, "type": chat.get("type", ""), "at": time.time()}
+                if msg.get("date") and msg["date"] < time.time() - 120:
+                    continue        # old command that waited while Show Monitor was off: don't replay it
+                try:
+                    self._command(token, cid, (msg.get("text") or "").strip())
+                except ValueError as exc:
+                    self.status["telegram_bot"] = str(exc)[:160]
+
+    def _command(self, token, cid, text):
+        if not text.startswith("/"):
+            return
+        cmd, _, arg = text.partition(" ")
+        cmd = cmd.split("@")[0].lower()
+        allowed = cid in [c.strip() for c in self.cfg().get("telegram_chats", "").split(",")]
+        say = lambda t: telegram_call(token, "sendMessage", {"chat_id": cid, "text": t[:4000], "parse_mode": "HTML",
+                                                             "disable_web_page_preview": True})
+        if not allowed:
+            say("👋 This is the Show Monitor bot for <b>%s</b>.\nThis chat isn't on the alert list yet. Chat ID: <code>%s</code>\n"
+                "Add it in Show Monitor → 🔔 Alerts, or press <b>Find my chat</b> there." % (_h(self.site()), cid))
+            return
+        if cmd in ("/status", "/start"):
+            say(self.status_text())
+        elif cmd == "/problems":
+            p = self.problem_lines()
+            say("\n".join(p) if p else "✅ No problems right now.")
+        elif cmd == "/mute":
+            minutes = int(arg) if arg.strip().isdigit() else 60
+            self.mute(minutes)
+            say("🔕 Alerts muted for %d min (until %s). /unmute to turn them back on." %
+                (minutes, datetime.fromtimestamp(time.time() + minutes * 60).strftime("%H:%M")))
+        elif cmd == "/unmute":
+            self.mute(0)
+        elif cmd == "/report":
+            hours = min(72, max(1, int(arg))) if arg.strip().isdigit() else 24
+            say("📋 Making the report for the last %d hour%s…" % (hours, "" if hours == 1 else "s"))
+            res = self.send_report(time.time() - hours * 3600, time.time(), force=True, chats=[cid])
+            if res.get("telegram") != "ok":
+                say("Couldn't send the report: %s" % _h(res.get("telegram") or "no Telegram bot set"))
+        else:
+            say("Commands:\n/status - what's online, what's not\n/problems - only the problems\n/report - the show report (file) for the last 24 h, /report 6 = last 6 h\n"
+                "/mute 60 - no alerts for 60 minutes (maintenance)\n/unmute - alerts back on")
+
+
+class QuietServer(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 128     # the default (5) refuses connections when phones, cameras and agents all arrive at once
+
+    def server_bind(self):
+        # Windows lets a second program take the same port when SO_REUSEADDR is on (Python's default): a new copy then
+        # "starts" fine while the old one keeps answering the browser. Take the port for ourselves only.
+        if IS_WINDOWS and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.allow_reuse_address = False
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        ThreadingHTTPServer.server_bind(self)
+
+    def handle_error(self, request, client_address):
+        if isinstance(sys.exc_info()[1], (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, socket.timeout)):
+            return   # a browser closed a picture / page early: normal, not worth a traceback
+        ThreadingHTTPServer.handle_error(self, request, client_address)
+
+
+def make_handler(monitor, options, scanner, cams=None, notifier=None, ptz=None, audio=None, stats=None, switches=None, matrix=None,
+                 inventory=None, live=None):
+    cams = cams or CameraHub(monitor)
+    live = live or LiveHub(monitor)
+    notifier = notifier or Notifier(monitor, options.port)
+    ptz = ptz or PtzHub(monitor)
+    audio = audio or AudioHub(monitor)
+    stats = stats or StatsHub(monitor)
+    switches = switches or SwitchHub(monitor)
+
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "ShowMonitor/" + APP_VERSION
+
+        def log_message(self, fmt, *args):  # keep the console clean
+            pass
+
+        # ----- helpers -----
+        def client_is_local(self):
+            try:
+                return ipaddress.ip_address(self.client_address[0]).is_loopback
+            except ValueError:
+                return False
+
+        def phone_token(self):
+            for part in (self.headers.get("Cookie") or "").split(";"):
+                key, _, value = part.strip().partition("=")
+                if key == "sm_phone":
+                    return value.strip()
+            return ""
+
+        def phone_ok(self):
+            if not hasattr(self, "_phone_ok"):
+                self._phone_ok = monitor.phone_check(self.phone_token())
+            return self._phone_ok
+
+        def can_control(self):
+            """Power, inputs, buttons: the laptop, or a phone signed in with the PIN."""
+            return options.allow_remote_edit or self.client_is_local() or self.phone_ok()
+
+        def can_edit(self):
+            """Adding / changing devices: the laptop, or PIN phones if that's allowed in Settings."""
+            return options.allow_remote_edit or self.client_is_local() or (self.phone_ok() and monitor.phone.get("can_edit"))
+
+        def send_body(self, code, body, ctype="application/json; charset=utf-8", extra=None):
+            if isinstance(body, str):
+                body = body.encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            if "Cache-Control" not in (extra or {}):
+                self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            for k, v in (extra or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def send_json(self, code, obj, extra=None):
+            self.send_body(code, json.dumps(obj, ensure_ascii=False), extra=extra)
+
+        def read_json(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            if length > 2 * 1024 * 1024:
+                raise ValidationError("Request too large.")
+            raw = self.rfile.read(length) if length else b"{}"
+            try:
+                data = json.loads(raw.decode("utf-8") or "{}")
+            except ValueError:
+                raise ValidationError("Invalid JSON.")
+            if not isinstance(data, dict):
+                raise ValidationError("Invalid request.")
+            return data
+
+        def forbid_if_cannot_control(self):
+            if not self.can_control():
+                self.send_json(403, {"error": "View-only: unlock phone control with the PIN first."})
+                return True
+            return False
+
+        def forbid_if_readonly(self):
+            if not self.can_edit():
+                self.send_json(403, {"error": "View-only: edit devices on the show laptop."})
+                return True
+            return False
+
+        def live_video(self, dev_id):
+            """The camera's H.264 as one endless fragmented MP4 (Media Source Extensions in the page)."""
+            q = "sd" if dict(parse_qsl(urlparse(self.path).query)).get("q") == "sd" else "hd"
+            f, err = live.feed(dev_id, q)
+            if f is None:
+                self.send_json(err[0], {"error": err[1]})
+                return
+            with f.cond:
+                f.viewers += 1      # counts while waiting for the first video too (the idle clean-up must not stop it)
+            try:
+                with f.cond:
+                    f.cond.wait_for(lambda: f.init is not None or f.closed, 18)    # ffmpeg gives up after 15 s: say why
+                    init, codec = f.init, f.codec
+                if f.unsupported:
+                    live.refuse(dev_id, f.quality, f)
+                    self.send_json(415, {"error": f.error})
+                    return
+                if init is None:
+                    self.send_json(503, {"error": f.error or "no video from the camera yet"})
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "video/mp4")
+                self.send_header("X-Codec", codec)
+                self.send_header("X-Size", f.size)
+                self.send_header("X-Quality", f.quality)
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                try:
+                    self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)   # send each 0.1 s piece at once
+                except OSError:
+                    pass
+                self.wfile.write(init)
+                with f.cond:     # start at the last keyframe; if the camera went quiet, wait for new video instead
+                    seq = f.seq if time.time() - f.last_data > 3 else 0
+                while True:
+                    with f.cond:
+                        f.cond.wait_for(lambda: f.seq > seq or f.closed, 5)
+                        # a screen that fell behind (slow link) skips to the newest keyframe group by itself
+                        new = [x for x in f.frags if x[0] > seq]
+                        closed = f.closed
+                        f.last_view = time.time()
+                    if new:
+                        self.wfile.write(b"".join(x[1] for x in new))
+                        seq = new[-1][0]
+                    elif closed:
+                        break
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                pass
+            finally:
+                with f.cond:
+                    f.viewers -= 1
+                f.last_view = time.time()
+
+        def camera(self, dev_id, what):
+            if what == "status":
+                self.send_json(200, cams.status(dev_id))
+                return
+            query = dict(p.split("=", 1) for p in (urlparse(self.path).query or "").split("&") if "=" in p)
+            feed = cams.feed(dev_id, "sd" if query.get("q") == "sd" else "hd")
+            if feed is None:
+                self.send_json(404, {"error": "No camera view set up for this device."})
+                return
+            if what == "frame.jpg":
+                # ?after=N waits (up to 5 s) for a picture newer than N, so a viewer gets each new frame once
+                try:
+                    after = int(query.get("after", "-1"))
+                except ValueError:
+                    after = -1
+                deadline = time.time() + 5
+                with feed.cond:
+                    while not feed.closed and time.time() < deadline and (feed.frame is None or feed.seq <= after
+                                                                          or time.time() - feed.frame_at > 6):
+                        if feed.error and feed.frame is None and time.time() > deadline - 3:
+                            break
+                        feed.cond.wait(0.5)
+                        feed.last_view = time.time()
+                    frame, seq, fresh = feed.frame, feed.seq, feed.frame_at and time.time() - feed.frame_at <= 6
+                if frame is None or (after >= 0 and (seq <= after or not fresh)):
+                    self.send_json(503, {"error": feed.error or "waiting for the first picture…", "seq": seq})
+                    return
+                self.send_body(200, frame, "image/jpeg", {"X-Seq": str(seq), "X-Fresh": "1" if fresh else "0"})
+                return
+            # what == "stream": plain MJPEG, e.g. for VLC, OBS (browser/media source) or a second screen
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=smframe")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                seq = -1
+                while True:
+                    if feed.closed:       # camera settings changed: carry on with the new feed
+                        feed, seq = cams.feed(dev_id), -1
+                        if feed is None:
+                            break
+                    feed.touch()
+                    with feed.cond:
+                        if feed.seq <= seq and not feed.closed:
+                            feed.cond.wait(5)
+                        frame, new_seq = feed.frame, feed.seq
+                    if frame is None or new_seq <= seq:
+                        continue
+                    seq = new_seq
+                    self.wfile.write(b"--smframe\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n" % len(frame))
+                    self.wfile.write(frame)
+                    self.wfile.write(b"\r\n")
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                pass
+
+        def control(self, path):
+            data = self.read_json()
+            if path == "/api/devices/bulk-power":
+                self.send_json(200, {"ok": True, "results": monitor.bulk_power(data.get("ids") or [], bool(data.get("on")))})
+                return
+            dev_id, action = path.split("/")[3], path.split("/")[4]
+            try:
+                if action == "power":
+                    ok, msg = monitor.power(dev_id, bool(data.get("on")))
+                elif action == "input":
+                    ok, msg = monitor.set_input(dev_id, data.get("code"))
+                elif action == "avmute":
+                    ok, msg = monitor.set_mute(dev_id, bool(data.get("on")))
+                elif action == "ptz":
+                    if data.get("action") == "preset" and data.get("store") and not self.can_edit():
+                        self.send_json(403, {"error": "Presets are stored from the show laptop."})
+                        return
+                    ok, msg = ptz.command(dev_id, data)
+                elif action == "matrix":
+                    ok, msg = matrix.command(dev_id, data, self.can_edit())
+                else:
+                    ok, msg = monitor.press_button(dev_id, data.get("index"))
+                self.send_json(200, {"ok": ok, "message": msg})
+            except KeyError:
+                self.send_json(404, {"error": "Device not found"})
+
+        # ----- routes -----
+        def do_GET(self):
+            path = urlparse(self.path).path
+            if path in ("/", "/index.html"):
+                html, source = load_dashboard()
+                if html is None:
+                    self.send_body(500, "Show Monitor: dashboard page %s" % source, "text/plain; charset=utf-8")
+                else:
+                    self.send_body(200, html, "text/html; charset=utf-8")
+                return
+            m = re.match(r"^/(?:icon-(180|192|512)\.png|apple-touch-icon(?:-precomposed)?\.png)$", path)
+            if m:
+                self.send_body(200, base64.b64decode("".join(ICONS_B64[int(m.group(1) or 180)])), "image/png",
+                               {"Cache-Control": "max-age=86400"})
+                return
+            if path == "/manifest.webmanifest":
+                self.send_body(200, web_manifest(monitor.show_name), "application/manifest+json")
+                return
+            if path == "/api/state":
+                if not self.client_is_local():
+                    VIEWERS[self.client_address[0]] = {"ua": (self.headers.get("User-Agent") or "")[:300], "seen": now_ts()}
+                snap = monitor.snapshot()
+                snap["can_edit"] = self.can_edit()
+                snap["can_control"] = self.can_control()
+                local = self.client_is_local() or options.allow_remote_edit
+                snap["phone"] = {"pin_set": bool(monitor.phone["pin_hash"]), "signed_in": self.phone_ok() and not self.client_is_local(),
+                                 "pin_can_edit": bool(monitor.phone.get("can_edit")), "is_laptop": local,
+                                 "phones": len(monitor.phone["tokens"]) if local else None}
+                ips = local_ipv4_addresses()
+                snap["lan_urls"] = ["http://%s:%d" % (ip, options.port) for ip in ips] \
+                    if options.host not in ("127.0.0.1", "localhost") else []
+                snap["new_devices"] = scanner.new_devices_list()
+                for d in snap["devices"]:
+                    if d.get("cam_mode", "none") != "none":
+                        d["cam"] = cams.status(d["id"])
+                    if d.get("snmp", "off") != "off":
+                        d["switch"] = switches.summary(d["id"])
+                    if d.get("matrix", "none") != "none" and matrix is not None:
+                        d["matrix_info"] = matrix.summary(d)
+                    d["switch_port"] = switches.where(d["id"])
+                if inventory is not None:
+                    tags = inventory.asset_tags(snap["devices"])
+                    for d in snap["devices"]:
+                        d["asset"] = tags.get(d["id"])
+                snap["ffmpeg"] = ffmpeg_available()
+                with monitor.lock:
+                    al = dict(monitor.alerts)
+                    snap["schedule"] = [dict(e) for e in monitor.schedule]
+                for key in ALERT_SECRETS:
+                    al["has_" + key] = bool(al.pop(key, ""))
+                al["muted"] = al.get("mute_until", 0) > time.time()
+                al["status"] = dict(notifier.status)
+                snap["alerts"] = al if self.can_edit() else {"enabled": al["enabled"], "muted": al["muted"], "mute_until": al["mute_until"]}
+                offset = -(time.altzone if time.localtime().tm_isdst > 0 else time.timezone)
+                snap["clock"] = {"time": datetime.now().strftime("%H:%M"), "day": datetime.now().weekday(),
+                                 "tz": time.strftime("%Z"), "utc_offset_min": offset // 60}
+                if local:      # where updates come from is set on the show laptop only
+                    with monitor.lock:
+                        upd = dict(monitor.updates)
+                    snap["update"] = {"auto": upd["auto"], "repo": upd["repo"], "built_in": UPDATE_REPO, "has_token": bool(upd["token"]),
+                                      "status": UPDATE_STATUS["text"], "at": UPDATE_STATUS["at"], "exe": FROZEN}
+                snap["show"] = {"file": monitor.current_show}
+                snap["local_subnets"] = [n["scan"] for n in cached_networks() if n["scan"]] or \
+                    [ip.rsplit(".", 1)[0] + ".0/24" for ip in ips]
+                self.send_json(200, snap)
+                return
+            if path in ("/api/inventory", "/api/inventory.csv", "/inventory/packing") and inventory is not None:
+                if not self.can_control():   # serials, MACs, where the gear is: laptop or a PIN phone only
+                    if path == "/api/inventory":
+                        self.send_json(403, {"error": "View-only: unlock with the phone PIN to see the inventory."})
+                    else:
+                        self.send_body(403, "View-only: unlock with the phone PIN to see the inventory.", "text/plain; charset=utf-8")
+                    return
+                if path == "/api/inventory":
+                    st = inventory.state()
+                    st["can_edit"], st["can_control"] = self.can_edit(), self.can_control()
+                    self.send_json(200, st)
+                elif path == "/api/inventory.csv":
+                    self.send_body(200, "\ufeff" + inventory.export_csv(), "text/csv; charset=utf-8",
+                                   {"Content-Disposition": 'attachment; filename="inventory.csv"'})
+                else:
+                    q = dict(parse_qsl(urlparse(self.path).query))
+                    self.send_body(200, packing_html(inventory, q.get("show")), "text/html; charset=utf-8")
+                return
+            if path in ("/api/history", "/report"):   # graphs and the post-show report (viewing is fine from any screen)
+                q = dict(parse_qsl(urlparse(self.path).query))
+                hist = monitor.history
+                if hist is None:
+                    self.send_json(503, {"error": "History isn't running."})
+                    return
+                try:
+                    if path == "/report":
+                        t0, t1 = hist._range(q)
+                        self.send_body(200, report_html(hist.report_data(t0, t1, q.get("all") != "1")), "text/html; charset=utf-8")
+                    elif q.get("id"):
+                        self.send_json(200, hist.device(q["id"], q))
+                    else:
+                        self.send_json(200, hist.overview(q))
+                except ValidationError as exc:
+                    if path == "/report":
+                        self.send_body(400, "Show Monitor report: %s" % exc, "text/plain; charset=utf-8")
+                    else:
+                        self.send_json(400, {"error": str(exc)})
+                return
+            m = re.match(r"^/api/matrix/([^/]+)$", path)
+            if m:   # routing of a video matrix (viewing is fine from any screen)
+                with monitor.lock:
+                    dev = monitor._find(m.group(1))
+                    dev = dict(dev) if dev else None
+                if dev is None or dev.get("matrix", "none") == "none" or matrix is None:
+                    self.send_json(404, {"error": "This device isn't set up as a video matrix."})
+                else:
+                    self.send_json(200, matrix.detail(dev))
+                return
+            m = re.match(r"^/api/switch/([^/]+)$", path)
+            if m:   # all ports of a switch for the Ports view (viewing is fine from any screen)
+                det = switches.detail(m.group(1))
+                if det is None:
+                    self.send_json(404, {"error": "No port readings for this device yet (is SNMP on for it?)."})
+                else:
+                    self.send_json(200, det)
+                return
+            m = re.match(r"^/agent/(windows|python)$", path)
+            if m:   # signed agent for agents that update themselves (they verify the signature, so no login needed)
+                bundle = agent_bundle()
+                if not bundle or m.group(1) not in bundle:
+                    self.send_json(404, {"error": "No signed agents in this Show Monitor."})
+                else:
+                    self.send_json(200, bundle[m.group(1)])
+                return
+            m = re.match(r"^/api/audio/([^/]+)$", path)
+            if m:   # live levels for the audio big view (viewing is fine from any screen)
+                with monitor.lock:
+                    dev = monitor._find(m.group(1))
+                    dev = dict(dev) if dev else None
+                if not dev or (dev.get("audio_src") or "none") == "none":
+                    self.send_json(404, {"error": "No audio levels set up for this device."})
+                    return
+                rdr = audio.reader(dev.get("audio_host") or dev["host"], dev.get("audio_port"), create=False)
+                rt = monitor.runtime.get(dev["id"])
+                self.send_json(200, {"live": bool(rdr and rdr.live()), "points": audio.points(dev, rdr),
+                                     "states": {p["key"]: p.get("state") for p in (rt.aud_points if rt else [])},
+                                     "silence_db": dev.get("audio_silence_db"), "loud_db": dev.get("audio_loud_db"),
+                                     "error": (rdr.error if rdr else "") or ""})
+                return
+            if path in ("/api/shows", "/api/shows/export"):
+                if self.forbid_if_readonly():
+                    return
+                if path == "/api/shows":
+                    with monitor.lock:
+                        self.send_json(200, {"current": monitor.current_show, "show_name": monitor.show_name,
+                                             "devices": len(monitor.devices), "shows": monitor.list_shows()})
+                    return
+                from urllib.parse import unquote
+                query = dict(p.split("=", 1) for p in (urlparse(self.path).query or "").split("&") if "=" in p)
+                try:
+                    data = monitor.export_show(unquote(query.get("file", "")) or None)
+                except ValidationError as exc:
+                    self.send_json(400, {"error": str(exc)})
+                    return
+                fname = re.sub(r"[^\w-]+", "-", data.get("show_name") or "show").strip("-") or "show"
+                self.send_body(200, json.dumps(data, indent=2, ensure_ascii=False), "application/json; charset=utf-8",
+                               {"Content-Disposition": 'attachment; filename="%s.showmonitor.json"' % fname})
+                return
+            if path == "/api/agent-check":
+                if self.forbid_if_readonly():
+                    return
+                from urllib.parse import unquote
+                query = dict(p.split("=", 1) for p in (urlparse(self.path).query or "").split("&") if "=" in p)
+                host = unquote(query.get("host", "")).strip()
+                if not host or " " in host:
+                    self.send_json(400, {"error": "Enter the computer's IP address first."})
+                    return
+                self.send_json(200, stats.probe_now(host, query.get("port") or AGENT_PORT))
+                return
+            if path == "/api/audio-scan":
+                if self.forbid_if_readonly():
+                    return
+                from urllib.parse import unquote
+                query = dict(p.split("=", 1) for p in (urlparse(self.path).query or "").split("&") if "=" in p)
+                host = unquote(query.get("host", "")).strip()
+                if not host or " " in host:
+                    self.send_json(400, {"error": "Enter the mixer's IP address first."})
+                    return
+                try:
+                    port = int(query.get("port") or X32_PORT)
+                except ValueError:
+                    port = X32_PORT
+                self.send_json(200, audio.scan(host, port))
+                return
+            m = re.match(r"^/api/cam/([^/]+)/live\.mp4$", path)
+            if m:   # live video: like the pictures, any screen may watch
+                self.live_video(m.group(1))
+                return
+            m = re.match(r"^/api/cam/([^/]+)/(frame\.jpg|stream|status)$", path)
+            if m:   # camera pictures: viewing is fine from any screen (read-only)
+                self.camera(m.group(1), m.group(2))
+                return
+            if path == "/api/alerts/chats":
+                if self.forbid_if_readonly():
+                    return
+                self.send_json(200, {"chats": sorted(notifier.chats_seen.values(), key=lambda c: -c["at"]),
+                                     "bot": notifier.status.get("telegram_bot", "")})
+                return
+            if path == "/api/ndi/sources":
+                query = dict(p.split("=", 1) for p in (urlparse(self.path).query or "").split("&") if "=" in p)
+                with monitor.lock:
+                    hosts = [d["host"] for d in monitor.devices if d.get("cam_mode") == "ndi"]
+                from urllib.parse import unquote
+                hosts.append(unquote(query.get("host", "")))
+                found = Ndi.sources(",".join(h for h in hosts if h), wait_ms=900)
+                self.send_json(200, {"ok": found is not None, "error": Ndi.error if found is None else "",
+                                     "version": Ndi.version, "sources": found or [], "ffmpeg": ffmpeg_available()})
+                return
+            if path == "/api/scan":
+                self.send_json(200, scanner.status())
+                return
+            if path in ("/api/devices.csv", "/api/events.csv") and not self.can_control():
+                # the device list (names, IPs, MACs, commands) and the log only for the laptop or a PIN phone
+                self.send_body(403, "View-only: unlock with the phone PIN to download this.", "text/plain; charset=utf-8")
+                return
+            if path == "/api/devices.csv":
+                name = "devices-%s.csv" % datetime.now().strftime("%Y%m%d-%H%M")
+                self.send_body(200, "﻿" + monitor.export_devices_csv(), "text/csv; charset=utf-8",
+                               {"Content-Disposition": 'attachment; filename="%s"' % name})
+                return
+            if path == "/api/events.csv":
+                name = "show-log-%s.csv" % datetime.now().strftime("%Y%m%d-%H%M")
+                self.send_body(200, "﻿" + monitor.export_events_csv(), "text/csv; charset=utf-8",
+                               {"Content-Disposition": 'attachment; filename="%s"' % name})
+                return
+            self.send_json(404, {"error": "Not found"})
+
+        def do_POST(self):
+            path = urlparse(self.path).path
+            try:
+                # Acknowledging silences the alarm for everyone, so it needs control (laptop or a PIN phone):
+                # people who only look can't quiet the show laptop
+                if path == "/api/ack":
+                    if self.forbid_if_cannot_control():
+                        return
+                    data = self.read_json()
+                    monitor.ack(data.get("id"))
+                    self.send_json(200, {"ok": True})
+                    return
+                if path == "/api/check-now":
+                    monitor.wake.set()
+                    self.send_json(200, {"ok": True})
+                    return
+                if path == "/api/phone/login":
+                    token, why = monitor.phone_login(self.read_json().get("pin"), self.client_address[0],
+                                                     self.headers.get("User-Agent") or "")
+                    if not token:
+                        self.send_json(403, {"error": why})
+                    else:
+                        self.send_json(200, {"ok": True}, {"Set-Cookie": "sm_phone=%s; Max-Age=31536000; Path=/; HttpOnly; SameSite=Strict" % token})
+                    return
+                if path == "/api/phone/logout":
+                    monitor.phone_logout(self.phone_token())
+                    self.send_json(200, {"ok": True}, {"Set-Cookie": "sm_phone=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict"})
+                    return
+                if path == "/api/phone/settings":
+                    if not (self.client_is_local() or options.allow_remote_edit):
+                        self.send_json(403, {"error": "Phone control is set up on the show laptop."})
+                        return
+                    monitor.phone_settings(self.read_json())
+                    self.send_json(200, {"ok": True})
+                    return
+                if path == "/api/inventory/move" and inventory is not None:     # crew with the PIN can check gear in / out
+                    if self.forbid_if_cannot_control():
+                        return
+                    data = self.read_json()
+                    self.send_json(200, {"ok": True, "moved": inventory.move(data.get("ids") or [], data.get("status"), data.get("show"))})
+                    return
+                if path in ("/api/maintenance", "/api/maintenance/end"):
+                    if self.forbid_if_cannot_control():
+                        return
+                    data = self.read_json()
+                    ids = data.get("ids") if isinstance(data.get("ids"), list) else None
+                    if path.endswith("/end"):
+                        self.send_json(200, {"ok": True, "count": monitor.end_maint(ids)})
+                    else:
+                        self.send_json(200, dict(monitor.start_maint(ids, data.get("minutes"), data.get("until"), data.get("note")), ok=True))
+                    return
+                if path == "/api/report/send":
+                    if self.forbid_if_cannot_control():
+                        return
+                    data = self.read_json()
+                    try:
+                        t0, t1 = History._range({k: data.get(k) for k in ("from", "to") if data.get(k) is not None})
+                        res = notifier.send_report(t0, t1, force=True)
+                    except (ValueError, ValidationError) as exc:
+                        self.send_json(400, {"error": str(exc)})
+                        return
+                    if not res:
+                        self.send_json(400, {"error": "Set up Telegram or email first (🔔 Alerts on the show laptop)."})
+                    else:
+                        self.send_json(200, {"ok": all(v == "ok" for v in res.values()), "results": res})
+                    return
+                if path == "/api/alerts/mute":
+                    if self.forbid_if_cannot_control():
+                        return
+                    minutes = int(self.read_json().get("minutes") or 0)
+                    notifier.mute(max(0, min(minutes, 7 * 24 * 60)))
+                    self.send_json(200, {"ok": True})
+                    return
+                if path == "/api/devices/bulk-power" or (path.startswith("/api/devices/") and len(path.split("/")) == 5 and
+                                                         path.split("/")[4] in ("power", "input", "avmute", "button", "ptz", "matrix")):
+                    if self.forbid_if_cannot_control():
+                        return
+                    self.control(path)
+                    return
+                if self.forbid_if_readonly():
+                    return
+                if path == "/api/devices":
+                    dev = monitor.add_device(self.read_json())
+                    self.send_json(200, {"ok": True, "device": public_device(dev)})
+                elif path == "/api/devices/bulk":
+                    added, errors = monitor.add_devices(self.read_json().get("devices"))
+                    if errors:
+                        self.send_json(400, {"error": "Fix the highlighted rows - nothing was added yet.", "errors": errors})
+                    else:
+                        self.send_json(200, {"ok": True, "added": len(added)})
+                elif path == "/api/devices/bulk-update":
+                    data = self.read_json()
+                    n = monitor.bulk_update(data.get("ids") or [], data.get("changes") or {})
+                    self.send_json(200, {"ok": True, "updated": n})
+                elif path == "/api/devices/bulk-delete":
+                    n = monitor.bulk_delete(self.read_json().get("ids") or [])
+                    self.send_json(200, {"ok": True, "removed": n})
+                elif path == "/api/scan":
+                    data = self.read_json()
+                    self.send_json(200, scanner.start(data.get("target"), data.get("timeout_ms", 500),
+                                                      mode=data.get("mode") or "range", listen=data.get("listen", True),
+                                                      identify=data.get("identify", True)))
+                elif path == "/api/groups":
+                    monitor.set_groups(self.read_json().get("groups") or [])
+                    self.send_json(200, {"ok": True})
+                elif path == "/api/move":
+                    data = self.read_json()
+                    try:
+                        monitor.move_device(str(data.get("id") or ""), data.get("group"), data.get("before"))
+                        self.send_json(200, {"ok": True})
+                    except KeyError:
+                        self.send_json(404, {"error": "Device not found"})
+                elif path == "/api/new-devices/dismiss":
+                    n = scanner.dismiss(self.read_json().get("ips"))
+                    self.send_json(200, {"ok": True, "dismissed": n})
+                elif path == "/api/test-check":
+                    self.send_json(200, monitor.test_check(self.read_json()))
+                elif path == "/api/alerts":
+                    data = self.read_json()
+                    with monitor.lock:
+                        monitor.alerts = clean_alerts(data, monitor.alerts)
+                    monitor.save()
+                    self.send_json(200, {"ok": True})
+                elif path == "/api/alerts/test":
+                    data = self.read_json()
+                    channel = data.get("channel")
+                    if channel == "heartbeat":
+                        res = notifier.heartbeat()
+                        self.send_json(200, {"ok": res == "ok", "message": "watchdog pinged" if res == "ok" else res})
+                    elif channel == "telegram":
+                        cfg = notifier.cfg()
+                        try:
+                            bot = telegram_call(cfg["telegram_token"], "getMe")
+                        except ValueError as exc:
+                            self.send_json(200, {"ok": False, "message": "Telegram: %s" % exc})
+                            return
+                        if not cfg.get("telegram_chats"):
+                            self.send_json(200, {"ok": False, "message": "Bot @%s works. Now send it a message from Telegram, then press Find my chat."
+                                                 % bot.get("username", "?")})
+                            return
+                        res = notifier.notify("✅ Test from Show Monitor. Alerts will arrive here.\n\n" + notifier.status_text(), "test", force=True)
+                        r = res.get("telegram", "")
+                        self.send_json(200, {"ok": r == "ok", "message": ("Sent via @%s" % bot.get("username", "?")) if r == "ok" else r})
+                    elif channel == "ntfy":
+                        cfg = notifier.cfg()
+                        if not cfg.get("ntfy_topic"):
+                            self.send_json(200, {"ok": False, "message": "Set a topic first (press Random)."})
+                            return
+                        try:
+                            notifier.ntfy_publish(cfg, "test", "✅ Test from Show Monitor. Alerts will arrive here.\n\n" +
+                                                  _plain(notifier.status_text()), "ok")
+                            self.send_json(200, {"ok": True, "message": "Sent to topic %s" % cfg["ntfy_topic"]})
+                        except ValueError as exc:
+                            self.send_json(200, {"ok": False, "message": str(exc)})
+                    elif channel == "email":
+                        try:
+                            send_email(notifier.cfg(), "[Show Monitor] %s: test" % notifier.site(),
+                                       "Test from Show Monitor. Alerts will arrive here.\n\n" + _plain(notifier.status_text()))
+                            self.send_json(200, {"ok": True, "message": "Email sent"})
+                        except ValueError as exc:
+                            self.send_json(200, {"ok": False, "message": str(exc)})
+                    else:
+                        self.send_json(400, {"error": "Unknown channel"})
+                elif path == "/api/schedule":
+                    entries = clean_schedule(self.read_json().get("entries"))
+                    with monitor.lock:
+                        monitor.schedule = entries
+                    monitor.save()
+                    self.send_json(200, {"ok": True, "entries": entries})
+                elif path == "/api/schedule/run":
+                    data = self.read_json()
+                    with monitor.lock:
+                        entry = next((dict(e) for e in monitor.schedule if e["id"] == data.get("id")), None)
+                    if entry is None:
+                        entry = (clean_schedule([data.get("entry")]) or [None])[0] if data.get("entry") else None
+                    if entry is None:
+                        self.send_json(404, {"error": "Schedule line not found - save it first."})
+                    else:
+                        self.send_json(200, dict(notifier.run_schedule(entry, manual=True), ok=True))
+                elif path == "/api/cam-test":
+                    self.send_json(200, monitor.test_camera(self.read_json()))
+                elif path.startswith("/api/shows/"):
+                    data, action = self.read_json(), path.rsplit("/", 1)[-1]
+                    if action == "save-as":
+                        self.send_json(200, {"ok": True, "file": monitor.save_show_as(data.get("name"))})
+                    elif action == "open":
+                        self.send_json(200, dict(monitor.open_show(str(data.get("file") or "")), ok=True))
+                    elif action == "new":
+                        self.send_json(200, dict(monitor.new_show(data.get("name"), str(data.get("from") or "")), ok=True))
+                    elif action == "delete":
+                        monitor.delete_show(str(data.get("file") or ""))
+                        self.send_json(200, {"ok": True})
+                    elif action == "rename":
+                        monitor.rename_show(str(data.get("file") or ""), data.get("name"))
+                        self.send_json(200, {"ok": True})
+                    elif action == "import":
+                        self.send_json(200, dict(monitor.import_show(data.get("data"), data.get("name") or ""), ok=True))
+                    else:
+                        self.send_json(404, {"error": "Not found"})
+                elif path == "/api/updates":
+                    if not (self.client_is_local() or options.allow_remote_edit):
+                        self.send_json(403, {"error": "Updates are set up on the show laptop."})
+                        return
+                    data = self.read_json()
+                    with monitor.lock:
+                        monitor.updates = clean_updates(data, monitor.updates)
+                    monitor.save()
+                    self.send_json(200, {"ok": True})
+                elif path == "/api/inventory" and inventory is not None:
+                    self.send_json(200, {"ok": True, "item": inventory.save_item(self.read_json())})
+                elif path == "/api/inventory/delete" and inventory is not None:
+                    self.send_json(200, {"ok": True, "deleted": inventory.delete(self.read_json().get("ids"))})
+                elif path == "/api/inventory/import" and inventory is not None:
+                    self.send_json(200, dict(inventory.import_csv(self.read_json().get("csv")), ok=True))
+                elif path == "/api/inventory/from-devices" and inventory is not None:
+                    self.send_json(200, dict(inventory.from_devices(self.read_json().get("ids")), ok=True))
+                elif path == "/api/matrix-test":
+                    self.send_json(200, monitor.test_matrix(self.read_json()))
+                elif path == "/api/snmp-test":
+                    self.send_json(200, monitor.test_snmp(self.read_json()))
+                elif path == "/api/ptz-test":
+                    self.send_json(200, monitor.test_ptz(self.read_json()))
+                elif path == "/api/scan/cancel":
+                    scanner.cancel()
+                    self.send_json(200, {"ok": True})
+                elif path == "/api/settings":
+                    monitor.update_settings(self.read_json())
+                    self.send_json(200, {"ok": True})
+                elif path == "/api/reorder":
+                    ids = self.read_json().get("ids") or []
+                    monitor.reorder([str(i) for i in ids])
+                    self.send_json(200, {"ok": True})
+                elif path == "/api/import":
+                    text = str(self.read_json().get("csv") or "")
+                    added, errors = monitor.import_devices_csv(text)
+                    self.send_json(200, {"ok": True, "added": added, "errors": errors})
+                elif path == "/api/events/clear":
+                    with monitor.lock:
+                        monitor.events.clear()
+                    self.send_json(200, {"ok": True})
+                else:
+                    self.send_json(404, {"error": "Not found"})
+            except ValidationError as exc:
+                self.send_json(400, {"error": str(exc)})
+
+        def do_PUT(self):
+            path = urlparse(self.path).path
+            if not path.startswith("/api/devices/"):
+                self.send_json(404, {"error": "Not found"})
+                return
+            if self.forbid_if_readonly():
+                return
+            dev_id = path.rsplit("/", 1)[-1]
+            try:
+                dev = monitor.update_device(dev_id, self.read_json())
+                self.send_json(200, {"ok": True, "device": public_device(dev)})
+            except KeyError:
+                self.send_json(404, {"error": "Device not found"})
+            except ValidationError as exc:
+                self.send_json(400, {"error": str(exc)})
+
+        def do_DELETE(self):
+            path = urlparse(self.path).path
+            if not path.startswith("/api/devices/"):
+                self.send_json(404, {"error": "Not found"})
+                return
+            if self.forbid_if_readonly():
+                return
+            try:
+                monitor.delete_device(path.rsplit("/", 1)[-1])
+                self.send_json(200, {"ok": True})
+            except KeyError:
+                self.send_json(404, {"error": "Device not found"})
+
+    return Handler
+
+
+# --------------------------------------------------------------------------- #
+#  Signed agent updates: RSA (PKCS#1 v1.5, SHA-256) in plain Python
+# --------------------------------------------------------------------------- #
+
+_SHA256_INFO = bytes.fromhex("3031300d060960864801650304020105000420")
+AGENT_FILES = {"windows": ("ShowMonitorAgent.ps1", r'\$AgentVersion = "([\d.]+)"'),
+               "python": ("show_monitor_agent.py", r'AGENT_VERSION = "([\d.]+)"')}
+
+
+def _emsa(digest, k):
+    t = _SHA256_INFO + digest
+    return b"\x00\x01" + b"\xff" * (k - len(t) - 3) + b"\x00" + t
+
+
+def rsa_sign(data, key):
+    n, d = int(key["n"], 16), int(key["d"], 16)
+    k = (n.bit_length() + 7) // 8
+    m = int.from_bytes(_emsa(hashlib.sha256(data).digest(), k), "big")
+    return pow(m, d, n).to_bytes(k, "big")
+
+
+def rsa_verify(data, sig, n, e=65537):
+    k = (n.bit_length() + 7) // 8
+    if len(sig) != k:
+        return False
+    return pow(int.from_bytes(sig, "big"), e, n).to_bytes(k, "big") == _emsa(hashlib.sha256(data).digest(), k)
+
+
+def load_signing_key(path=SIGNING_KEY_PATH):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            key = json.load(fh)
+        int(key["n"], 16), int(key["d"], 16)
+        return key
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def sign_agents(folder, key):
+    """{kind: {version, file, code (base64), sig (base64)}} for the agent files in folder."""
+    out = {}
+    for kind, (name, pattern) in AGENT_FILES.items():
+        with open(os.path.join(folder, name), "rb") as fh:
+            code = fh.read().replace(b"\r\n", b"\n")
+        m = re.search(pattern.encode(), code)
+        out[kind] = {"version": m.group(1).decode() if m else "0", "file": name,
+                     "code": base64.b64encode(code).decode(), "sig": base64.b64encode(rsa_sign(code, key)).decode()}
+    return out
+
+
+_AGENT_CACHE = {"key": None, "bundle": None}
+
+
+def agent_bundle():
+    """The signed agents this Show Monitor hands out: built in (release), or signed on the fly (working copy with the key)."""
+    if AGENT_BUNDLE:
+        if _AGENT_CACHE["bundle"] is None:
+            import gzip
+            _AGENT_CACHE["bundle"] = json.loads(gzip.decompress(base64.b64decode("".join(AGENT_BUNDLE))).decode("utf-8"))
+        return _AGENT_CACHE["bundle"]
+    folder = os.path.join(BASE_DIR, "agent")
+    key = load_signing_key()
+    if not key or not os.path.isdir(folder):
+        return None
+    try:
+        stamp = tuple(os.path.getmtime(os.path.join(folder, f)) for f, _p in AGENT_FILES.values())
+    except OSError:
+        return None
+    if _AGENT_CACHE["key"] != stamp:
+        _AGENT_CACHE["key"], _AGENT_CACHE["bundle"] = stamp, sign_agents(folder, key)
+    return _AGENT_CACHE["bundle"]
+
+
+# --------------------------------------------------------------------------- #
+#  Self-update from GitHub, when Show Monitor opens
+# --------------------------------------------------------------------------- #
+
+def clean_updates(data, current):
+    out = dict(current)
+    if not isinstance(data, dict):
+        return out
+    if "auto" in data:
+        out["auto"] = bool(data.get("auto"))
+    if "repo" in data:
+        out["repo"] = ", ".join(update_sources(str(data.get("repo") or "")))[:400]
+    if data.get("clear_token"):
+        out["token"] = ""
+    elif data.get("token") not in (None, ""):
+        out["token"] = str(data.get("token")).strip()[:200]
+    return out
+
+
+def update_sources(text):
+    """'owner/repo, https://site/folder/' -> ['owner/repo', 'https://site/folder'] (GitHub repos and / or web addresses)."""
+    out = []
+    for s in re.split(r"[,\s]+", text or ""):
+        s = s.strip().rstrip("/")
+        if not s:
+            continue
+        m = re.match(r"^(?:https?://)?(?:www\.)?github\.com/([\w.-]+/[\w.-]+?)(?:\.git)?$", s)
+        if m:
+            s = m.group(1)
+        elif re.fullmatch(r"[\w.-]+/[\w.-]+\.git", s):
+            s = s[:-4]                     # "owner/name.git" copied from GitHub's clone address (seen on the Osaka Pi)
+        if not (re.match(r"^https?://[^\s/]+", s) or re.fullmatch(r"[\w.-]+/[\w.-]+", s)):
+            raise ValidationError("Update sources are a GitHub repo (owner/name) or a web address (https://...), separated by commas.")
+        if s not in out:
+            out.append(s)
+    return out[:5]
+
+
+def source_file(source, path, token="", limit=20 * 1024 * 1024, timeout=10):
+    """One release file from a source: a GitHub repo, or a web folder (<address>/<file>)."""
+    if not source.startswith(("http://", "https://")):
+        return github_file(source, path, token, limit, timeout)
+    url = source.rstrip("/") + "/" + path
+    headers = {"User-Agent": "ShowMonitor/" + APP_VERSION}
+    if token:
+        headers.update({"Authorization": "Bearer " + token, "PRIVATE-TOKEN": token})    # GitHub-style / GitLab-style keys
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout) as r:
+            data = r.read(limit + 1)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            raise ValueError("no %s at %s" % (path, source))
+        if exc.code in (401, 403):
+            raise ValueError("%s needs a login / key (HTTP %d)" % (source, exc.code))
+        raise ValueError("%s answered HTTP %d" % (source, exc.code))
+    except (urllib.error.URLError, OSError) as exc:
+        raise ValueError("couldn't reach %s (%s)" % (urlparse(url).netloc, getattr(exc, "reason", exc)))
+    if len(data) > limit:
+        raise ValueError("the file at %s is too big" % source)
+    return data
+
+
+def latest_release(sources, token=""):
+    """-> (source, latest.json) from the first source that answers."""
+    problems = []
+    for src in sources:
+        try:
+            info = json.loads(source_file(src, "latest.json", token, limit=64 * 1024, timeout=6).decode("utf-8"))
+            if isinstance(info, dict) and info.get("version"):
+                return src, info
+            problems.append("%s: latest.json doesn't say a version" % src)
+        except (ValueError, UnicodeDecodeError) as exc:
+            problems.append(str(exc))
+    raise ValueError("; ".join(problems) or "no update source set")
+
+
+def version_tuple(v):
+    return tuple(int(x) for x in re.findall(r"\d+", str(v or "")))[:4]
+
+
+def github_file(repo, path, token="", limit=20 * 1024 * 1024, timeout=10):
+    """One file from the repo's default branch (public repos, or private ones with a read-only key)."""
+    url = "%s/repos/%s/contents/%s" % (UPDATE_API.rstrip("/"), repo, path)
+    headers = {"Accept": "application/vnd.github.raw", "User-Agent": "ShowMonitor/" + APP_VERSION}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout) as r:
+            data = r.read(limit + 1)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            raise ValueError("no release files at github.com/%s (is the repo name right? a private repo needs a key)" % repo)
+        if exc.code == 401:
+            raise ValueError("GitHub didn't accept the key (wrong or expired)")
+        if exc.code in (403, 429):
+            raise ValueError("GitHub says too many checks from this network - try again later")
+        raise ValueError("GitHub answered HTTP %d" % exc.code)
+    except (urllib.error.URLError, OSError) as exc:
+        raise ValueError("couldn't reach GitHub, no internet? (%s)" % getattr(exc, "reason", exc))
+    if len(data) > limit:
+        raise ValueError("the file on GitHub is too big")
+    return data
+
+
+def _update_config(config_path):
+    cfg = {"auto": True, "repo": "", "token": ""}
+    try:
+        with open(config_path, encoding="utf-8") as fh:
+            cfg = clean_updates(json.load(fh).get("updates") or {}, cfg)
+    except (OSError, ValueError, AttributeError, ValidationError):
+        pass
+    cfg["repo"] = cfg["repo"] or UPDATE_REPO
+    return cfg
+
+
+def _skipped():
+    try:
+        with open(os.path.join(BACKUP_DIR, "skip.json"), encoding="utf-8") as fh:
+            return [str(v) for v in json.load(fh)]
+    except (OSError, ValueError, TypeError):
+        return []
+
+
+def _skip(version):
+    with open(os.path.join(BACKUP_DIR, "skip.json"), "w", encoding="utf-8") as fh:
+        json.dump(sorted(set(_skipped() + [version])), fh)
+
+
+def _prune_backups(keep=5):
+    import shutil
+    try:
+        olds = sorted((d for d in os.listdir(BACKUP_DIR) if re.fullmatch(r"v[\d.]+", d)), key=version_tuple)
+    except OSError:
+        return
+    for d in olds[:-keep]:
+        shutil.rmtree(os.path.join(BACKUP_DIR, d), ignore_errors=True)
+
+
+def _wait(proc):
+    while True:
+        try:
+            return proc.wait()
+        except KeyboardInterrupt:
+            continue      # Ctrl+C reaches the running version too: wait until it has stopped
+
+
+def check_for_update(options):
+    """When Show Monitor opens: if GitHub has a newer version, keep this one in backup/vX.Y.Z, put the new one in
+    its place and run it. If the new one crashes while starting, put the old one back. Returns if there's nothing to do."""
+    import shutil
+    if os.environ.get("SHOWMON_NO_UPDATE") or options.no_update:
+        return
+    if os.path.exists(os.path.join(BASE_DIR, "make_release.py")):
+        UPDATE_STATUS.update(at=now_ts(), text="this is the working copy (development folder): it never updates itself")
+        return                                        # never overwrite the source we develop in, whatever Settings say
+    cfg = _update_config(options.config)
+    if not cfg["repo"]:
+        return                                        # no update source built in or set
+    if FROZEN:
+        UPDATE_STATUS.update(at=now_ts(), text="the .exe version doesn't update itself - use show_monitor.py for automatic updates")
+        return
+    if not cfg["auto"]:
+        UPDATE_STATUS.update(at=now_ts(), text="automatic updates are off")
+        return
+    script = os.path.abspath(__file__)
+    print("Checking for a new version...", end=" ", flush=True)
+    try:
+        try:
+            sources = update_sources(cfg["repo"])
+        except ValidationError as exc:
+            raise ValueError(str(exc))
+        src, info = latest_release(sources, cfg["token"])
+        new = str(info.get("version") or "")
+        if not version_tuple(new) or version_tuple(new) <= version_tuple(APP_VERSION):
+            print("up to date (v%s)." % APP_VERSION)
+            UPDATE_STATUS.update(at=now_ts(), text="up to date")
+            return
+        if new in _skipped():
+            print("v%s is out, but it didn't start here last time - staying on v%s." % (new, APP_VERSION))
+            UPDATE_STATUS.update(at=now_ts(), text="v%s is out but didn't start here last time - staying on v%s" % (new, APP_VERSION))
+            return
+        print("v%s found, downloading..." % new, end=" ", flush=True)
+        data = source_file(src, "show_monitor.py", cfg["token"], timeout=30)
+        if hashlib.sha256(data).hexdigest() != str(info.get("sha256") or "").lower():
+            raise ValueError("the download doesn't match its fingerprint (damaged on the way?)")
+        text = data.decode("utf-8")
+        if ('APP_VERSION = "%s"' % new) not in text:
+            raise ValueError("the downloaded file isn't version %s" % new)
+        compile(text, "show_monitor.py", "exec")      # it must at least be valid Python
+    except (ValueError, SyntaxError, UnicodeDecodeError, KeyError) as exc:
+        print("couldn't update: %s. Carrying on with v%s." % (exc, APP_VERSION))
+        UPDATE_STATUS.update(at=now_ts(), text="couldn't update: %s" % exc)
+        return
+    backup = os.path.join(BACKUP_DIR, "v" + APP_VERSION)
+    try:
+        os.makedirs(backup, exist_ok=True)
+        shutil.copy2(script, os.path.join(backup, "show_monitor.py"))
+        tmp = script + ".new"
+        with open(tmp, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp, script)
+    except OSError as exc:
+        print("couldn't install it (%s). Carrying on with v%s." % (exc, APP_VERSION))
+        UPDATE_STATUS.update(at=now_ts(), text="couldn't install v%s: %s" % (new, exc))
+        return
+    _prune_backups()
+    print("installed (from %s). The old version is kept in %s" % (src, backup))
+    sys.exit(_run_updated(script, APP_VERSION, new, backup))
+
+
+def _run_updated(script, old, new, backup):
+    import shutil
+    flag = os.path.join(BACKUP_DIR, ".started-" + new)
+    try:
+        os.remove(flag)
+    except OSError:
+        pass
+    print("Starting v%s..." % new, flush=True)
+    started = time.time()
+    code = _wait(subprocess.Popen([sys.executable, script] + sys.argv[1:],
+                                  env=dict(os.environ, SHOWMON_NO_UPDATE="1", SHOWMON_UPDATED_FROM=old)))
+    if code in (0, PORT_BUSY_EXIT) or os.path.exists(flag) or time.time() - started > 120:
+        return code
+    print("! v%s didn't start (exit code %s). Going back to v%s - it won't try v%s again." % (new, code, old, new))
+    try:
+        shutil.copy2(os.path.join(backup, "show_monitor.py"), script)
+        _skip(new)
+    except OSError as exc:
+        print("! Couldn't put v%s back (%s). It's in %s: copy it over show_monitor.py." % (old, exc, backup))
+        return code
+    return _wait(subprocess.Popen([sys.executable, script] + sys.argv[1:],
+                                  env=dict(os.environ, SHOWMON_NO_UPDATE="1", SHOWMON_ROLLED_BACK=new)))
+
+
+def main():
+    parser = argparse.ArgumentParser(description="%s - live device monitor for show networks" % APP_NAME)
+    parser.add_argument("--port", type=int, default=8765, help="dashboard port (default 8765)")
+    parser.add_argument("--local-only", action="store_true",
+                        help="only allow this computer to open the dashboard")
+    parser.add_argument("--allow-remote-edit", action="store_true",
+                        help="let other devices on the network add/edit devices (default: view + ack only)")
+    parser.add_argument("--no-browser", action="store_true", help="don't open the browser on start")
+    parser.add_argument("--config", default=CONFIG_PATH, help="path to devices.json")
+    parser.add_argument("--no-update", action="store_true", help="don't check GitHub for a new version this time")
+    options = parser.parse_args()
+    options.host = "127.0.0.1" if options.local_only else "0.0.0.0"
+
+    check_for_update(options)          # may install a new version and run that instead (never returns then)
+    SM_PORT[0] = options.port
+    monitor = Monitor(options.config)
+    updated_from, rolled_back = os.environ.get("SHOWMON_UPDATED_FROM"), os.environ.get("SHOWMON_ROLLED_BACK")
+    if updated_from:
+        UPDATE_STATUS.update(at=now_ts(), text="updated from v%s to v%s when it opened" % (updated_from, APP_VERSION))
+        monitor.add_event("INFO", None, "Show Monitor updated from v%s to v%s (old version kept in the backup folder)"
+                          % (updated_from, APP_VERSION))
+    if rolled_back:
+        UPDATE_STATUS.update(at=now_ts(), text="v%s didn't start here, so it went back to v%s" % (rolled_back, APP_VERSION))
+        monitor.add_event("INFO", None, "update to v%s failed to start - went back to v%s" % (rolled_back, APP_VERSION))
+    try:
+        notifier = Notifier(monitor, options.port)
+        monitor.notifier = notifier
+        History(monitor)
+        server = QuietServer((options.host, options.port),
+                             make_handler(monitor, options, Scanner(monitor), CameraHub(monitor), notifier, PtzHub(monitor),
+                                          AudioHub(monitor), StatsHub(monitor), SwitchHub(monitor), MatrixHub(monitor),
+                                          Inventory(monitor), LiveHub(monitor)))
+    except OSError as exc:
+        print("! Could not start on port %d (%s)." % (options.port, exc))
+        print("  Show Monitor is probably already running in another window.")
+        print("  Close ALL other Show Monitor windows, then start it again.")
+        print("  (Or run on another port: py show_monitor.py --port 8766)")
+        if IS_WINDOWS and not sys.stdin.closed:
+            try:
+                input("Press Enter to close...")
+            except EOFError:
+                pass
+        sys.exit(PORT_BUSY_EXIT)
+    server.daemon_threads = True
+
+    worker = threading.Thread(target=monitor.loop, name="checker", daemon=True)
+    worker.start()
+    notifier.start()
+    report_stuck(monitor)                 # the last run froze and quit? say so (alerts too)
+    stuck_guard(monitor)                  # as a service: quit (and get restarted) if the checks ever freeze
+    threading.Thread(target=local_networks, daemon=True).start()  # warm up network detection
+
+    # 127.0.0.1, not "localhost": on Windows "localhost" tries IPv6 first and every request waits ~0.3 s for it
+    local_url = "http://127.0.0.1:%d" % options.port
+    print("=" * 60)
+    print("  %s %s" % (APP_NAME, APP_VERSION))
+    print("  Devices : %d   (config: %s)" % (len(monitor.devices), options.config))
+    print("  Open    : %s" % local_url)
+    if not options.local_only:
+        for ip in local_ipv4_addresses():
+            print("  Phones  : http://%s:%d" % (ip, options.port))
+        if not options.allow_remote_edit:
+            print("  (Other devices can view; acknowledging / control need the phone PIN; editing is laptop-only)")
+    print("  Logs    : %s" % LOG_DIR)
+    print("  Page    : %s" % load_dashboard()[1])
+    print("  Python  : %s" % sys.version.split()[0])
+    print("  Stop    : close this window or press Ctrl+C")
+    print("=" * 60)
+
+    if updated_from:     # tell the copy that installed us that we started fine (so it doesn't roll back)
+        try:
+            open(os.path.join(BACKUP_DIR, ".started-" + APP_VERSION), "w").close()
+        except OSError:
+            pass
+    if not options.no_browser:
+        threading.Timer(1.0, lambda: webbrowser.open(local_url)).start()
+
+    try:
+        server.serve_forever(poll_interval=0.5)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        monitor.stop_flag.set()
+        monitor.wake.set()
+        server.server_close()
+        print("Stopped.")
+
+
+if __name__ == "__main__":
+    main()
