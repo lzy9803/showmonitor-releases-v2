@@ -45,7 +45,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qsl
 
 APP_NAME = "Show Monitor"
-APP_VERSION = "2.0.10"
+APP_VERSION = "2.0.11"
 
 IS_WINDOWS = platform.system() == "Windows"
 IS_MAC = platform.system() == "Darwin"
@@ -8863,8 +8863,10 @@ class History(object):
         """A state strip per device (worst state per bucket, '' = not recorded) for the timeline of the whole show."""
         t0, t1 = self._range(q)
         samples, events, names = self.read(t0, t1)
-        n = 240
-        step = max(HIST_STEP, (t1 - t0) / n)
+        # 240 slots, but never shorter than one sample (1 a minute): 1 hour = 60 slots, 3 hours = 180. Before (20 Oct 2026),
+        # a short range still sent 240 slots with only the first 60 / 180 used, so the page drew the hour in the left quarter.
+        n = min(240, max(1, int((t1 - t0) // HIST_STEP)))
+        step = (t1 - t0) / n
         strips = {}
         for t, rows in samples:
             b = min(n - 1, int((t - t0) // step))
