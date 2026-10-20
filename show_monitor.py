@@ -45,7 +45,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qsl
 
 APP_NAME = "Show Monitor"
-APP_VERSION = "2.0.14"
+APP_VERSION = "2.0.15"
 
 IS_WINDOWS = platform.system() == "Windows"
 IS_MAC = platform.system() == "Darwin"
@@ -4780,7 +4780,7 @@ class AudioHub(object):
             if new == old:
                 return
             if new == "silent":
-                rt.aud_acked = False
+                rt.aud_acked = self.m._ack_kept(real["id"], "aud")
                 self.m.add_event("NOSIG", real, "%s (below %g dB for %d s)" % (text, silence_db, silence_s))
             elif old == "silent":
                 self.m.add_event("SIGOK", real, "audio back (after %s)" % fmt_duration(t - (rt.aud_since or t)))
@@ -6293,6 +6293,7 @@ class Monitor(object):
         self.current_show = ""         # file in shows/ that mirrors the open show ("" = not saved as a show yet)
         self.notifier = None
         self.round_done = time.time()  # when the last check round finished (the stuck guard watches it)
+        self.ack_saved = {}            # {device id: ["down" | "sig" | "aud"]}: acknowledgements kept over a restart (Boss 20 Oct 2026)
         self.round_count = 0           # finished check rounds (the page's Refresh waits for a round that started after its click)
         self.round_busy = False
         self.expect_changed = False    # a projector switched on elsewhere reset power_expect: save after the round
@@ -6318,6 +6319,10 @@ class Monitor(object):
         self._apply_show(data)
         cur = str(data.get("current_show") or "")
         self.current_show = cur if re.fullmatch(r"[\w-]+\.json", cur) else ""
+        for k, v in (data.get("acked") or {}).items() if isinstance(data.get("acked"), dict) else []:
+            kinds = [x for x in (v if isinstance(v, list) else []) if x in ("down", "sig", "aud")]
+            if kinds:
+                self.ack_saved[str(k)] = kinds
         for k, v in (data.get("maintenance") or {}).items() if isinstance(data.get("maintenance"), dict) else []:
             try:
                 self.maint[str(k)] = {"until": float(v["until"]), "note": str(v.get("note") or "")[:80]}
@@ -6847,6 +6852,7 @@ class Monitor(object):
                 "updates": self.updates,
                 "current_show": self.current_show,
                 "maintenance": self.maint,
+                "acked": self.ack_saved,
             }
             tmp = self.config_path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as fh:
@@ -6950,6 +6956,8 @@ class Monitor(object):
             self._net_guard(results)
             for dev, result in results:
                 self._apply_result(dev, result)
+            if self._ack_tidy():
+                self.expect_changed = True
             if self.expect_changed:
                 self.expect_changed = False
                 self.save()
@@ -7036,7 +7044,7 @@ class Monitor(object):
         if ok is False:
             rt.sig_bad += 1
             if rt.sig_state != "bad" and rt.sig_bad >= SIGNAL_THRESHOLD:
-                rt.sig_state, rt.sig_since, rt.sig_acked = "bad", t, False
+                rt.sig_state, rt.sig_since, rt.sig_acked = "bad", t, self._ack_kept(dev["id"], "sig")
                 where = info.get("input_label")
                 self.add_event("NOSIG", dev, (text or "check failed") + ((" on " + where) if where else ""))
         else:
@@ -7089,7 +7097,7 @@ class Monitor(object):
                 rt.status = "down"
                 rt.since = t
                 rt.down_since = t
-                rt.acked = False
+                rt.acked = self._ack_kept(dev["id"], "down")
                 rt.down_logged = not quiet
                 if not quiet:
                     self.add_event("DOWN", dev, ("no response (%d checks)" % rt.fails) if rt.last_seen else
@@ -7348,17 +7356,45 @@ class Monitor(object):
             self._finish_maint(done, "time up")
             self.save()
 
+    def _ack_kept(self, dev_id, kind):
+        """Was this device acknowledged (offline / no signal / no audio) before a restart, and hasn't come back since?"""
+        return kind in self.ack_saved.get(dev_id, ())
+
+    def _ack_tidy(self):
+        """A device that came back forgets its kept acknowledgement (the next failure alarms as usual). True when changed.
+        Not on "unknown" / "na" (right after a start, before the first answer)."""
+        changed = False
+        ids = {d["id"] for d in self.devices}
+        for dev_id, kinds in list(self.ack_saved.items()):
+            rt = self.runtime.get(dev_id)
+            keep = [] if dev_id not in ids else [k for k in kinds if not rt or not (
+                (k == "down" and rt.status == "up") or (k == "sig" and rt.sig_state == "ok") or (k == "aud" and rt.aud_state in ("ok", "loud")))]
+            if keep != kinds:
+                changed = True
+                if keep:
+                    self.ack_saved[dev_id] = keep
+                else:
+                    self.ack_saved.pop(dev_id, None)
+        return changed
+
     def ack(self, dev_id=None):
         with self.lock:
             for d in self.devices:
                 if dev_id is None or d["id"] == dev_id:
                     rt = self.runtime.get(d["id"])
+                    kinds = set(self.ack_saved.get(d["id"], ()))
                     if rt and rt.status == "down":
                         rt.acked = True
+                        kinds.add("down")
                     if rt and rt.sig_state == "bad":
                         rt.sig_acked = True
+                        kinds.add("sig")
                     if rt and rt.aud_state == "silent":
                         rt.aud_acked = True
+                        kinds.add("aud")
+                    if kinds:
+                        self.ack_saved[d["id"]] = sorted(kinds)
+        self.save()     # kept over a restart
 
     def test_check(self, data):
         """Run a check once with the given (unsaved) settings - for the Test button."""
