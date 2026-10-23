@@ -26,6 +26,7 @@ import os
 import platform
 import re
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -45,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qsl
 
 APP_NAME = "Show Monitor"
-APP_VERSION = "2.0.20"
+APP_VERSION = "2.0.21"
 
 IS_WINDOWS = platform.system() == "Windows"
 IS_MAC = platform.system() == "Darwin"
@@ -11669,6 +11670,142 @@ def report_stuck(monitor):
     return True
 
 
+# ---------- why did Show Monitor (re)start? (Boss, 23 Oct 2026: update / restart / reboot / power trip) ----------
+ALIVE_EVERY = float(os.environ.get("SHOWMON_ALIVE_EVERY", "60"))
+STARTUP_MSG_S = float(os.environ.get("SHOWMON_STARTUP_MSG_S", "45"))  # the start message waits this long (the first checks are in)    # s between "still alive" notes (a power trip is known to this)
+
+
+def alive_path(monitor):
+    return os.path.join(os.path.dirname(os.path.abspath(monitor.config_path)), ".alive")
+
+
+def boot_info():
+    """This boot of the computer: Linux's boot id (new on every boot) and the boot time (wall clock - uptime).
+    Windows has no boot id: the boot time from GetTickCount64 (Fast Startup "shut down" keeps the uptime: only a restart counts)."""
+    bid, bt = os.environ.get("SHOWMON_BOOT_ID", ""), None
+    if not bid:
+        try:
+            with open("/proc/sys/kernel/random/boot_id") as fh:
+                bid = fh.read().strip()
+        except OSError:
+            pass
+    try:
+        with open("/proc/uptime") as fh:
+            bt = time.time() - float(fh.read().split()[0])
+    except (OSError, ValueError, IndexError):
+        if IS_WINDOWS:
+            try:
+                k = ctypes.windll.kernel32
+                k.GetTickCount64.restype = ctypes.c_ulonglong
+                bt = time.time() - k.GetTickCount64() / 1000.0
+            except Exception:
+                bt = None
+    return bid, bt
+
+
+def _same_boot(old, bid, bt):
+    if old.get("boot_id") and bid:
+        return old["boot_id"] == bid
+    if old.get("boot_t") and bt:
+        return abs(float(old["boot_t"]) - bt) < 120
+    return True                                      # can't tell: don't claim a reboot
+
+
+def write_alive(monitor, stopped=None):
+    """The "still alive" note (every ALIVE_EVERY s) and, on a proper stop, how it stopped. Never raises."""
+    bid, bt = boot_info()
+    data = {"t": time.time(), "boot_id": bid, "boot_t": bt, "version": APP_VERSION, "pid": os.getpid()}
+    if stopped:
+        data.update(stopped=time.time(), how=stopped)
+    try:
+        tmp = alive_path(monitor) + ".tmp"
+        with open(tmp, "w") as fh:
+            json.dump(data, fh)
+        os.replace(tmp, alive_path(monitor))
+    except OSError:
+        pass
+
+
+def alive_writer(monitor):
+    def run():
+        while not monitor.stop_flag.is_set():
+            write_alive(monitor)
+            monitor.stop_flag.wait(ALIVE_EVERY)
+    threading.Thread(target=run, name="alive", daemon=True).start()
+
+
+def restart_reason(monitor, updated_from=None, rolled_back=None):
+    """On start, before the first note of this run: what the last run's note says -> monitor.restart_info
+    {kind first | update | rollback | restart | reboot | power | crash | frozen, since (stop / last sign of life), how, cause}."""
+    info = {"kind": "first", "since": None, "how": "", "cause": "", "mono": time.monotonic(), "old": "", "new": APP_VERSION}
+    try:
+        with open(alive_path(monitor)) as fh:
+            old = json.load(fh)
+        if not isinstance(old, dict):
+            raise ValueError
+    except (OSError, ValueError):
+        old = None
+    bid, bt = boot_info()
+    if old:
+        same = _same_boot(old, bid, bt)
+        if old.get("stopped"):
+            info.update(since=float(old["stopped"]), how=str(old.get("how") or ""), cause="restart" if same else "reboot")
+        else:
+            info.update(since=float(old.get("t") or 0) or None, cause="crash" if same else "power")
+        if os.path.exists(stuck_marker(monitor)):
+            info["cause"] = "frozen"
+        info["kind"] = info["cause"]
+        info["old"] = str(old.get("version") or "")
+    if rolled_back:
+        info.update(kind="rollback", old=rolled_back)
+    elif updated_from:
+        info.update(kind="update", old=updated_from)
+    elif info["old"] and info["old"] != APP_VERSION:
+        info["kind"] = "update"                       # a new file put in by hand (USB / scp) since the last run
+    monitor.restart_info = info
+    return info
+
+
+def restart_text(info, now=None):
+    """The first line(s) of the "Show Monitor started" message (Telegram HTML)."""
+    now = now if now is not None else time.time()
+    back = now - (time.monotonic() - info["mono"])          # when this run started, on the clock as it is NOW (a Pi
+    since = info.get("since")                               # without a clock battery may start before its time is set)
+    hm = lambda ts: datetime.fromtimestamp(ts).strftime("%H:%M")
+    off = back - since if since else None
+    span = ""
+    if off is not None and 0 <= off < 60 * 86400:
+        day = "" if datetime.fromtimestamp(since).date() == datetime.fromtimestamp(back).date() else datetime.fromtimestamp(since).strftime("%a %d %b ")
+        span = "%s%s → %s, off %s%s" % (day, hm(since), hm(back), "about " if info["cause"] in ("power", "crash", "frozen") else "", fmt_duration(off))
+    why = {"restart": "it was stopped properly and started again" + (" (%s)" % info["how"] if info.get("how") else ""),
+           "reboot": "the Show Monitor computer was restarted (shut down properly)",
+           "power": "the Show Monitor computer went off without shutting down: power trip or sudden reboot",
+           "crash": "Show Monitor stopped unexpectedly (the computer stayed on)",
+           "frozen": "Show Monitor froze and restarted itself"}.get(info.get("cause"), "")
+    k = info["kind"]
+    if k == "update":
+        lines = ["🔄 <b>Restarted for the new update</b>: v%s → v%s" % (_h(info["old"]), APP_VERSION)]
+        if info.get("cause") in ("power", "crash", "frozen", "reboot"):
+            lines.append("Why it restarted: " + why)
+    elif k == "rollback":
+        lines = ["⚠️ <b>The update to v%s failed to start</b>: back on v%s" % (_h(info["old"]), APP_VERSION)]
+    elif k == "restart":
+        lines = ["🔁 <b>Show Monitor was restarted</b>", why[0].upper() + why[1:]]
+    elif k == "reboot":
+        lines = ["🔁 <b>The Show Monitor computer was restarted</b> (shut down properly)"]
+    elif k == "power":
+        lines = ["⚡ <b>Power trip or sudden reboot</b>", "The Show Monitor computer went off without shutting down."]
+    elif k == "crash":
+        lines = ["⚠️ <b>Show Monitor stopped unexpectedly</b> and started again (the computer stayed on)"]
+    elif k == "frozen":
+        lines = ["⚠️ <b>Show Monitor froze</b> and restarted itself"]
+    else:
+        lines = ["▶️ <b>Show Monitor started</b>"]
+    if span:
+        lines.append(("Last sign of life " if info["cause"] in ("power", "crash") else "") + span)
+    return "\n".join(lines)
+
+
 class Notifier(object):
     """Sends alerts, the daily report, the watchdog heartbeat, and runs the power schedule."""
     ICONS = {"DOWN": "🔴", "UP": "🟢", "NOSIG": "🟣", "SIGOK": "🟢", "INFO": "🔸"}
@@ -12687,10 +12824,15 @@ class Notifier(object):
                 self._flush()
                 cfg = self.cfg()
                 now = time.time()
-                if not self.startup_sent and now - self.started > 45:
+                if not self.startup_sent and now - self.started > STARTUP_MSG_S:
                     self.startup_sent = True
+                    info = getattr(self.m, "restart_info", None)     # why it (re)started: update / restart / reboot / power trip...
+                    head = restart_text(info) if info else "▶️ <b>Show Monitor started</b>"
+                    if info and info["kind"] != "first":
+                        with self.m.lock:
+                            self.m.add_event("INFO", None, "Show Monitor started: " + _plain(head).replace("\n", " · "))
                     if cfg.get("enabled"):
-                        self.notify("▶️ Show Monitor started (after a restart or power cut?)\n\n" + self.status_text("Status"), "started")
+                        self.notify(head + "\n\n" + self.status_text("Status"), "started: " + _plain(head.split("\n")[0]))
                 if cfg.get("heartbeat_url") and now >= self.next_heartbeat:
                     self.next_heartbeat = now + cfg.get("heartbeat_minutes", 5) * 60
                     self.heartbeat(cfg)
@@ -14063,6 +14205,9 @@ def _run_updated(script, old, new, backup):
                                   env=dict(os.environ, SHOWMON_NO_UPDATE="1", SHOWMON_ROLLED_BACK=new)))
 
 
+CONSOLE_HANDLER = [None]     # kept alive: Windows calls it when the window closes
+
+
 def main():
     parser = argparse.ArgumentParser(description="%s - live device monitor for show networks" % APP_NAME)
     parser.add_argument("--port", type=int, default=8765, help="dashboard port (default 8765)")
@@ -14087,6 +14232,7 @@ def main():
     if rolled_back:
         UPDATE_STATUS.update(at=now_ts(), text="v%s didn't start here, so it went back to v%s" % (rolled_back, APP_VERSION))
         monitor.add_event("INFO", None, "update to v%s failed to start - went back to v%s" % (rolled_back, APP_VERSION))
+    restart_reason(monitor, updated_from, rolled_back)      # why this start: the last run's "still alive" note
     try:
         notifier = Notifier(monitor, options.port)
         monitor.notifier = notifier
@@ -14111,6 +14257,28 @@ def main():
     worker = threading.Thread(target=monitor.loop, name="checker", daemon=True)
     worker.start()
     notifier.start()
+    alive_writer(monitor)                 # only now: the port is ours (a second copy that can't start must not touch the note)
+    stopping = {"how": "stopped by hand (Ctrl+C)"}
+
+    def on_signal(signum, _frame):        # a proper stop: service restart (systemd), computer shutting down, Ctrl+Break
+        stopping["how"] = "service restart or shutdown" if signum == getattr(signal, "SIGTERM", None) else "stopped by hand"
+        raise SystemExit(0)
+    for name in ("SIGTERM", "SIGBREAK"):
+        if hasattr(signal, name):
+            try:
+                signal.signal(getattr(signal, name), on_signal)
+            except (ValueError, OSError):
+                pass
+    if IS_WINDOWS:                        # closing the window / logging off / shutting down: note it before Windows ends us
+        try:
+            def on_console(event):
+                if event in (2, 5, 6):
+                    write_alive(monitor, {2: "window closed", 5: "Windows logging off", 6: "Windows shutting down"}[event])
+                return False
+            CONSOLE_HANDLER[0] = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_uint)(on_console)
+            ctypes.windll.kernel32.SetConsoleCtrlHandler(CONSOLE_HANDLER[0], True)
+        except Exception:
+            pass
     report_stuck(monitor)                 # the last run froze and quit? say so (alerts too)
     stuck_guard(monitor)                  # as a service: quit (and get restarted) if the checks ever freeze
     threading.Thread(target=local_networks, daemon=True).start()  # warm up network detection
@@ -14145,6 +14313,7 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        write_alive(monitor, stopping["how"])    # stopped properly (next start: "restarted", not "power trip")
         monitor.stop_flag.set()
         monitor.wake.set()
         server.server_close()
