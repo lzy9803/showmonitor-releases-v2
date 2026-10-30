@@ -47,7 +47,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qsl
 
 APP_NAME = "Show Monitor"
-APP_VERSION = "2.1.7"
+APP_VERSION = "2.1.8"
 
 IS_WINDOWS = platform.system() == "Windows"
 IS_MAC = platform.system() == "Darwin"
@@ -4974,6 +4974,9 @@ X32_MIX_ACTIVE_S = 15        # the window asks every second; sync stops this lon
 X32_MIX_QUIET_S = 2.0        # a fader moved in one go = one log line, written this long after it stopped
 X32_ASK_GAP_S = 0.05         # 8 questions per gap: a real M32C dropped answers when ~340 were asked at once (Osaka, 30 Oct 2026)
 X32_MIX_RETRY_S = 2.0        # values still missing are asked again this long after the last question went out
+X32_SET_HOLD_S = 0.8         # after Show Monitor sets a value, other values for it are the desk's late old answers (a real M32C
+                             # answered a question sent right after a mute with "unmuted": MUTE lit only on the 2nd click)
+X32_SET_CONFIRM_S = 1.0      # ... and it's asked back this long after the set
 
 
 def x32_strips():
@@ -5059,6 +5062,8 @@ class X32Meters(object):
         self.quiet_until = 0.0         # after a scene recall: the flood of changes isn't logged one by one
         self.sock, self.xremote_at = None, 0.0
         self._name_queue, self.next_ask, self.next_missing, self.missing_tries = [], 0.0, 0.0, 0
+        self.held = {}                 # (key, field) -> (value Show Monitor set, until): the desk's other answers ignored till then
+        self.confirm = {}              # OSC path -> when to ask it back after a set
         threading.Thread(target=self._run, name="x32-meters", daemon=True).start()
 
     def close(self):
@@ -5119,6 +5124,9 @@ class X32Meters(object):
         """A value from the desk (a reply, an /xremote push) or one Show Monitor just set (by = who)."""
         now = time.time()
         with self.mix_lock:
+            h = self.held.get((key, field))
+            if by is None and h and now < h[1] and not (abs(h[0] - val) < 0.0006 if field == "fader" else h[0] == val):
+                return             # the desk's late answer from before our set (asked again at X32_SET_CONFIRM_S)
             if key == "scene":
                 if field == "current":
                     old, self.scene_cur = self.scene_cur, int(val)
@@ -5201,9 +5209,11 @@ class X32Meters(object):
         with self.mix_lock:                       # noted before sending: a quick desk answers before _send returns
             now = time.time()
             self.ours[(key, field)] = [x for x in self.ours.get((key, field), ()) if now - x[1] < 60][-19:] + [(val, now)]
+            self.held[(key, field)] = (val, now + X32_SET_HOLD_S)
+            self.confirm[path] = now + X32_SET_CONFIRM_S
         self._mix_got(key, field, val, by=by)
         try:
-            self._send(msg, _osc(path))           # set, then ask it back (the reply confirms it)
+            self._send(msg)                       # set; asked back a second later (asked at once, the desk answers the old value)
         except OSError as exc:
             return False, "Couldn't reach the mixer: %s" % exc
         return True, words
@@ -5216,14 +5226,17 @@ class X32Meters(object):
         if not 0 <= i < X32_SCENES:
             raise ValidationError("Scenes are numbered 00 to 99.")
         try:
-            self._send(_osc("/-action/goscene", i), _osc("/-show/prepos/current"))
+            self._send(_osc("/-action/goscene", i))
         except OSError as exc:
             return False, "Couldn't reach the mixer: %s" % exc
         with self.mix_lock:
-            self.quiet_until = time.time() + 5     # the desk now sends every value that changed: one line for the scene
+            now = time.time()
+            self.quiet_until = now + 5             # the desk now sends every value that changed: one line for the scene
             self.scene_cur = i
-            self.pending[("scene", "ours")] = {"old": None, "new": i, "at": time.time() - X32_MIX_QUIET_S, "by": by}
-            self.next_full = 0.0                   # read everything again
+            self.held[("scene", "current")] = (i, now + X32_SET_HOLD_S)
+            self.confirm["/-show/prepos/current"] = now + X32_SET_CONFIRM_S
+            self.pending[("scene", "ours")] = {"old": None, "new": i, "at": now - X32_MIX_QUIET_S, "by": by}
+            self.next_full = now + X32_SET_CONFIRM_S    # read everything again (once the desk has loaded it)
         nm = self.scenes.get(i, "")
         return True, "scene %02d%s recalled" % (i, ' "%s"' % nm if nm else "")
 
@@ -5292,6 +5305,13 @@ class X32Meters(object):
                         self.mix_queue = self._mix_missing()     # the real desk drops answers when asked too fast: ask those again
                 else:
                     self.xremote_at, self.next_full, self.mix_queue = 0.0, 0.0, []
+                if self.confirm:
+                    with self.mix_lock:
+                        due = [p for p, t in self.confirm.items() if now >= t]
+                        for p in due:
+                            del self.confirm[p]
+                    for p in due:
+                        sock.send(_osc(p))
                 if now >= self.next_ask and (self.mix_queue or self._name_queue):
                     self.next_ask = now + X32_ASK_GAP_S          # a few questions at a time, at a steady pace (a burst loses replies)
                     q = self._name_queue or self.mix_queue      # names first: they label the strips
