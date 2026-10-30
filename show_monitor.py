@@ -47,7 +47,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qsl
 
 APP_NAME = "Show Monitor"
-APP_VERSION = "2.1.6"
+APP_VERSION = "2.1.7"
 
 IS_WINDOWS = platform.system() == "Windows"
 IS_MAC = platform.system() == "Darwin"
@@ -4972,6 +4972,8 @@ X32_MIX_MAINS = [("main", "/main/st", "Main LR"), ("mono", "/main/m", "Mono / Ce
 X32_SCENES = 100
 X32_MIX_ACTIVE_S = 15        # the window asks every second; sync stops this long after the last ask (unless "watch" is on)
 X32_MIX_QUIET_S = 2.0        # a fader moved in one go = one log line, written this long after it stopped
+X32_ASK_GAP_S = 0.05         # 8 questions per gap: a real M32C dropped answers when ~340 were asked at once (Osaka, 30 Oct 2026)
+X32_MIX_RETRY_S = 2.0        # values still missing are asked again this long after the last question went out
 
 
 def x32_strips():
@@ -5056,6 +5058,7 @@ class X32Meters(object):
         self.pending = {}              # (key, field) -> {old, new, at, by}: changes waiting to be logged
         self.quiet_until = 0.0         # after a scene recall: the flood of changes isn't logged one by one
         self.sock, self.xremote_at = None, 0.0
+        self._name_queue, self.next_ask, self.next_missing, self.missing_tries = [], 0.0, 0.0, 0
         threading.Thread(target=self._run, name="x32-meters", daemon=True).start()
 
     def close(self):
@@ -5224,6 +5227,21 @@ class X32Meters(object):
         nm = self.scenes.get(i, "")
         return True, "scene %02d%s recalled" % (i, ' "%s"' % nm if nm else "")
 
+    def _mix_missing(self):
+        """The questions whose answers never came (fader / mute / colour / DCA name / scene name)."""
+        with self.mix_lock:
+            q = []
+            for key, st in X32_STRIP_INFO.items():
+                m = self.mix.get(key) or {}
+                q += [st[f] for f in ("fader", "on", "color") if m.get(f) is None]
+                if st["kind"] == "dca" and m.get("name") is None:
+                    q.append(st["name"])
+            if self.scene_cur is None:
+                q.append("/-show/prepos/current")
+            if self.scenes_at:
+                q += ["/-show/showfile/scene/%03d/name" % i for i in range(X32_SCENES) if i not in self.scenes]
+        return q
+
     def mixer(self):
         """Everything the Mixer window draws."""
         strips = []
@@ -5260,7 +5278,7 @@ class X32Meters(object):
                         sock.send(_osc("/xremote"))
                         self.xremote_at = now + 8
                     if now >= getattr(self, "next_full", 0.0):     # read everything (again: UDP can lose a push)
-                        self.next_full = now + 60
+                        self.next_full, self.missing_tries = now + 60, 0
                         q = []
                         for st in X32_STRIP_INFO.values():
                             q += [st["fader"], st["on"], st["color"]] + ([st["name"]] if st["kind"] == "dca" else [])
@@ -5269,11 +5287,22 @@ class X32Meters(object):
                             self.scenes_at = now
                             q += ["/-show/showfile/scene/%03d/name" % i for i in range(X32_SCENES)]
                         self.mix_queue = q
-                    for path in self.mix_queue[:8]:
-                        sock.send(_osc(path))
-                    self.mix_queue = self.mix_queue[8:]
+                    elif not self.mix_queue and now >= self.next_missing and self.missing_tries < 5:
+                        self.next_missing, self.missing_tries = now + X32_MIX_RETRY_S, self.missing_tries + 1
+                        self.mix_queue = self._mix_missing()     # the real desk drops answers when asked too fast: ask those again
                 else:
                     self.xremote_at, self.next_full, self.mix_queue = 0.0, 0.0, []
+                if now >= self.next_ask and (self.mix_queue or self._name_queue):
+                    self.next_ask = now + X32_ASK_GAP_S          # a few questions at a time, at a steady pace (a burst loses replies)
+                    q = self._name_queue or self.mix_queue      # names first: they label the strips
+                    for path in q[:8]:
+                        sock.send(_osc(path))
+                    if q is self._name_queue:
+                        self._name_queue = q[8:]
+                    else:
+                        self.mix_queue = q[8:]
+                        if not self.mix_queue:
+                            self.next_missing = now + X32_MIX_RETRY_S
                 if now >= next_sub:
                     sock.send(_osc("/meters", "/meters/0"))
                     sock.send(_osc("/meters", "/meters/2"))
@@ -5287,9 +5316,7 @@ class X32Meters(object):
                         self._names_full = now
                     self._name_queue = queue
                     next_names = now + (5 if missing else 60)
-                for path in getattr(self, "_name_queue", [])[:8]:
-                    sock.send(_osc(path))
-                self._name_queue = getattr(self, "_name_queue", [])[8:]
+                sock.settimeout(X32_ASK_GAP_S if self.mix_queue or self._name_queue else 0.5)    # keep the pace without meters too
                 self._handle(sock.recv(8192))
             except socket.timeout:
                 if self.frame_at and not self.live():
