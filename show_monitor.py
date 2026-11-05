@@ -47,7 +47,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qsl
 
 APP_NAME = "Show Monitor"
-APP_VERSION = "2.1.14"
+APP_VERSION = "2.1.15"
 
 IS_WINDOWS = platform.system() == "Windows"
 IS_MAC = platform.system() == "Darwin"
@@ -11959,6 +11959,7 @@ TG_TOPIC_LABELS = {"alert": "Alerts", "show": "Show day", "report": "Reports"}
 TG_ROLE_WORDS = {"tech": "tech", "readonly": "readonly", "read-only": "readonly", "read": "readonly", "viewer": "readonly"}
 TG_ROLE_LABELS = {"owner": "Owner", "tech": "Tech", "readonly": "Read only"}
 TG_LOCKED = ("/mute", "/unmute")      # + /topic with a word: Owner and Tech only
+CLIENT_WARN_S = float(os.environ.get("SHOWMON_CLIENT_WARN_S", 3600))      # a client channel still failing: tell our team again after this long
 TG_ADMIN_S = float(os.environ.get("SHOWMON_TG_ADMIN_S", 60))      # how long Steph trusts the group's admin list before asking again
 WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 
@@ -12581,6 +12582,7 @@ class Notifier(object):
         self.chats_seen = {}            # chat id -> name (people who messaged the bot)
         self.status = {"telegram": "", "email": "", "heartbeat": "", "last_alert": 0}
         self.tg_admins = {}         # chat -> (when asked, set of admins' numbers, whether the last question failed)
+        self.client_failing = {}    # client channel -> when our team was last told it's failing
         self.slot_day = {}             # slot id -> its last result today {d, t, ok, w} (the page's Today strip)
         self.started = time.time()
         self.next_heartbeat = 0.0
@@ -13430,7 +13432,40 @@ class Notifier(object):
                     out["email"] = str(exc)
                     if not test:
                         self._retry_later("client email", lambda first, to=client["emails"], su=subj, b=body: send_email(dict(self.cfg(), email_to=to), su, b))
+        if out and not test:
+            self._client_result(out, html_text)
         return out
+
+    @staticmethod
+    def _client_hint(why):
+        low = why.lower()
+        if "not enough rights" in low or "have no rights" in low:
+            return "The bot isn't allowed to post in the client's group: make it an admin there (Telegram: Group, Edit, Administrators)."
+        if "upgraded to a supergroup" in low:
+            return "The client group's chat ID changed. 🔔 Alerts, Show slots: press Find the client's chat, or type the new ID, then Save."
+        if "chat not found" in low or "kicked" in low or "not a member" in low:
+            return "The bot can't reach the client's chat: add it to the group again, then check the ID in 🔔 Alerts, Show slots."
+        return "Check 🔔 Alerts, Show slots, then press Send a test to the client."
+
+    def _client_result(self, out, html_text):
+        """Our team hears when the client didn't get a message, because the client won't tell us (Osaka, 5 Nov 2026: 3 lost in silence).
+        Once, then again every CLIENT_WARN_S while it keeps failing, and once when it works again. A lost picture alone doesn't count."""
+        now, lines, back = time.time(), [], []
+        for channel, why in out.items():
+            if why == "ok" or "picture not sent" in why:
+                if channel in self.client_failing:
+                    del self.client_failing[channel]
+                    back.append(channel.capitalize())
+                continue
+            if now - self.client_failing.get(channel, 0) >= CLIENT_WARN_S:
+                self.client_failing[channel] = now
+                lines.append("%s: %s\n👉 %s" % (channel.capitalize(), _h(why[:200]), self._client_hint(why)))
+        if lines:
+            lost = " ".join(_plain(html_text).split())[:160]
+            self.notify("⚠️ <b>The client didn't get this message:</b>\n%s\n\n%s" % (_h(lost), "\n".join(lines)), "client message failed",
+                        force=True, level="problem", only=("telegram", "ntfy", "email"))
+        if back:
+            self.notify("✅ Client messages are going through again (%s)." % ", ".join(back), "client messages ok", force=True, level="ok")
 
     def slot_photos(self, slot):
         """📷 One picture from each chosen camera (every camera when none is chosen), one camera after another so the
