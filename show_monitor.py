@@ -47,7 +47,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qsl
 
 APP_NAME = "Show Monitor"
-APP_VERSION = "2.1.12"
+APP_VERSION = "2.1.13"
 
 IS_WINDOWS = platform.system() == "Windows"
 IS_MAC = platform.system() == "Darwin"
@@ -13839,8 +13839,12 @@ class Notifier(object):
                     continue
                 uid, name = str(u["id"]), self.tg_name(u)[:60]
                 row = known.get(uid)
+                user = str(u.get("username") or "")[:40]
                 if row is None or (not row.get("named") and row.get("name") != name):     # a name the Owner gave stays
-                    known[uid] = dict(row or {"role": "tech"}, name=name)
+                    known[uid] = dict(row or {"role": "tech"}, name=name, user=user)
+                    changed = True
+                elif row.get("user", "") != user:
+                    row["user"] = user
                     changed = True
             if changed:
                 if len(known) > 200:
@@ -13859,17 +13863,49 @@ class Notifier(object):
             self.m.add_event("INFO", None, "Telegram: %s is now %s (set by %s)" % (known[str(uid)]["name"], TG_ROLE_LABELS[role], by))
         self.m.save()
 
+    @staticmethod
+    def tg_find(cfg, text, exact=False):
+        """Who is meant: @username (with or without the @), a whole name, or a part of one. -> [person's key, ...]"""
+        q = str(text).strip().lstrip("@").lower()
+        people = cfg.get("telegram_people") or {}
+        if not q:
+            return []
+        hit = [i for i, r in people.items() if str(r.get("user") or "").lower() == q] or \
+            [i for i, r in people.items() if str(r.get("name") or "").lower() == q]
+        return hit or ([] if exact else [i for i, r in people.items() if q in str(r.get("name") or "").lower()])
+
     def _name_command(self, cfg, arg, sender, reply, say):
-        """/name Eric Tan on a reply: the Owner gives someone the name everyone knows them by (Telegram gives bots no phone numbers)."""
+        """/name Hong Hong Tan, or /name Hong Tan on a reply: the Owner gives someone the name everyone knows them by
+        (Telegram gives bots no phone numbers)."""
         if not cfg.get("telegram_owner"):
             return say("Roles are off. Choose the Owner first: Show Monitor → 🔔 Alerts → Telegram.")
         if self.tg_role(cfg, (sender or {}).get("id")) != "owner":
             return say("Only the Owner can set names.")
-        new = re.sub(r"\s+", " ", arg).strip()[:60]
-        if not new or not reply or reply.get("is_bot"):
-            return say("Reply to someone's message with: /name Eric Tan")
-        self.tg_learn([reply])
-        uid = str(reply.get("id"))
+        how = "Reply to someone's message with: /name Eric Tan\nOr without a reply: /name Eric Eric Tan (their name now, then the new one)"
+        words = re.sub(r"\s+", " ", arg).strip().split(" ") if arg.strip() else []
+        if reply:
+            if reply.get("is_bot") or not words:
+                return say(how)
+            self.tg_learn([reply])
+            uid, new = str(reply.get("id")), " ".join(words)
+        else:
+            if not words:
+                return say(how)
+            found, new = [], ""
+            for n in range(len(words) - 1, 0, -1):       # the longest start of the line that is someone's name
+                found = self.tg_find(cfg, " ".join(words[:n]), exact=True)
+                if found:
+                    new = " ".join(words[n:])
+                    break
+            if not found and len(words) > 1:
+                found, new = self.tg_find(cfg, words[0]), " ".join(words[1:])
+            if not new:
+                one = self.tg_find(cfg, words[0])
+                return say("What should %s be called? Type: /name %s New Name" % (_h(cfg["telegram_people"][one[0]]["name"]), _h(words[0])) if len(one) == 1 else how)
+            if len(found) != 1:
+                return say(self._not_one(cfg, found))
+            uid = found[0]
+        new = new[:60]
         with self.m.lock:
             known = json.loads(json.dumps(self.m.alerts.get("telegram_people") or {}))
             old = known[uid].get("name")
@@ -13879,23 +13915,38 @@ class Notifier(object):
         self.m.save()
         say("✅ <b>%s</b> is now called <b>%s</b>." % (_h(old), _h(new)))
 
+    @staticmethod
+    def _not_one(cfg, found):
+        people = cfg.get("telegram_people") or {}
+        if found:
+            return "That could be: %s. Use more of the name." % _h(", ".join(str(people[i].get("name")) for i in found))
+        return "Found 0 people called that. Steph knows: %s. Someone new must type a command first (/whoami)." % (
+            _h(", ".join(sorted(str(r.get("name")) for r in people.values()))) or "nobody yet")
+
     def _role_command(self, cfg, arg, sender, reply, say):
-        """/role tech | readonly: on a reply to someone, or with their name. The Owner only."""
+        """/role tech Hong, /role readonly @Hong_Hong11, /role Hong tech, or /role tech on a reply. The Owner only."""
         if not cfg.get("telegram_owner"):
             return say("Roles are off. Choose the Owner first: Show Monitor → 🔔 Alerts → Telegram.")
         if self.tg_role(cfg, (sender or {}).get("id")) != "owner":
             return say("Only the Owner can set roles.")
-        word, _, name = arg.strip().partition(" ")
-        role = TG_ROLE_WORDS.get(word.lower())
+        words = arg.split()
+        how = ("Type: /role readonly Hong or /role tech Hong\nOr reply to someone's message with /role readonly or /role tech\n"
+               "tech = can post, /mute, /topic. readonly = can read and ask, not /mute or /topic.\n/roles lists everyone.")
+        if words and words[0].lower() == "name":
+            return say("To change a name: /name %s New Name" % _h(" ".join(words[1:]) or "Hong"))
+        role = TG_ROLE_WORDS.get(words[0].lower()) if words else None
+        name = " ".join(words[1:])
+        if not role and len(words) > 1 and TG_ROLE_WORDS.get(words[-1].lower()):      # /role Hong tech
+            role, name = TG_ROLE_WORDS[words[-1].lower()], " ".join(words[:-1])
         if not role:
-            return say("Reply to someone's message with:\n/role tech - can post, /mute, /topic\n/role readonly - can read and ask, not /mute or /topic\n"
-                       "Or with a name Steph knows: /role readonly Eric\n/roles lists everyone.")
-        name = name.strip().lower()
+            one = self.tg_find(cfg, arg) if arg.strip() else []
+            if len(one) == 1:
+                return say("Which role for %s? Type: /role readonly %s or /role tech %s" % (_h(cfg["telegram_people"][one[0]]["name"]), _h(arg.strip()), _h(arg.strip())))
+            return say(how)
         if name:
-            known = (cfg.get("telegram_people") or {})
-            found = [i for i, r in known.items() if name == str(r.get("name")).lower()] or [i for i, r in known.items() if name in str(r.get("name")).lower()]
+            found = self.tg_find(cfg, name)
             if len(found) != 1:
-                return say("Found %d people called that. /roles lists the names; or reply to their message." % len(found))
+                return say(self._not_one(cfg, found))
             uid = found[0]
         elif reply:
             if reply.get("is_bot"):
@@ -13903,7 +13954,7 @@ class Notifier(object):
             self.tg_learn([reply])
             uid = str(reply.get("id"))
         else:
-            return say("Reply to their message with /role %s, or add their name." % word.lower())
+            return say("Who? Reply to their message with /role %s, or add their name: /role %s Hong" % (words[0].lower(), words[0].lower()))
         if uid == cfg.get("telegram_owner"):
             return say("That's the Owner. The Owner is chosen in Show Monitor → 🔔 Alerts.")
         self.tg_set_role(uid, role, self.tg_name(sender))
@@ -13958,7 +14009,10 @@ class Notifier(object):
             tag = " (@%s)" % sender["username"] if sender_id and sender.get("username") else ""
             say("<b>%s</b>%s\nRole: <b>%s</b>" % (_h(name), _h(tag), TG_ROLE_LABELS[role]))
         elif cmd == "/roles":
-            say(self._roles_text(cfg))
+            if arg.strip() and role == "owner":
+                say("Did you mean: /role %s ?" % _h(arg.strip()))
+            else:
+                say(self._roles_text(cfg))
         elif cmd == "/role":
             self._role_command(cfg, arg, sender if sender_id else None, reply, say)
         elif cmd == "/name":
