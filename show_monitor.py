@@ -47,7 +47,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qsl
 
 APP_NAME = "Show Monitor"
-APP_VERSION = "2.1.11"
+APP_VERSION = "2.1.12"
 
 IS_WINDOWS = platform.system() == "Windows"
 IS_MAC = platform.system() == "Darwin"
@@ -11996,7 +11996,7 @@ def clean_alerts(data, current):
             raise ValidationError("Telegram chat ID \"%s\" doesn't look right (numbers, e.g. 123456789 or -100123...)." % c)
     out["telegram_chats"] = ", ".join(chats)
     if out["telegram_owner"] and not re.fullmatch(r"\d{1,20}", out["telegram_owner"]):
-        raise ValidationError("The Telegram Owner must be a person's number (type /whoami in the group).")
+        raise ValidationError("Pick the Telegram Owner from the list (type /whoami in the group first).")
     if out["telegram_token"] and not re.fullmatch(r"\d{5,15}:[\w-]{20,80}", out["telegram_token"]):
         raise ValidationError("That doesn't look like a Telegram bot token (it looks like 123456789:ABC-def...).")
     parse_times(out["report_times"])     # raises if bad
@@ -13839,7 +13839,7 @@ class Notifier(object):
                     continue
                 uid, name = str(u["id"]), self.tg_name(u)[:60]
                 row = known.get(uid)
-                if row is None or row.get("name") != name:
+                if row is None or (not row.get("named") and row.get("name") != name):     # a name the Owner gave stays
                     known[uid] = dict(row or {"role": "tech"}, name=name)
                     changed = True
             if changed:
@@ -13858,6 +13858,26 @@ class Notifier(object):
             self.m.alerts["telegram_people"] = known
             self.m.add_event("INFO", None, "Telegram: %s is now %s (set by %s)" % (known[str(uid)]["name"], TG_ROLE_LABELS[role], by))
         self.m.save()
+
+    def _name_command(self, cfg, arg, sender, reply, say):
+        """/name Eric Tan on a reply: the Owner gives someone the name everyone knows them by (Telegram gives bots no phone numbers)."""
+        if not cfg.get("telegram_owner"):
+            return say("Roles are off. Choose the Owner first: Show Monitor → 🔔 Alerts → Telegram.")
+        if self.tg_role(cfg, (sender or {}).get("id")) != "owner":
+            return say("Only the Owner can set names.")
+        new = re.sub(r"\s+", " ", arg).strip()[:60]
+        if not new or not reply or reply.get("is_bot"):
+            return say("Reply to someone's message with: /name Eric Tan")
+        self.tg_learn([reply])
+        uid = str(reply.get("id"))
+        with self.m.lock:
+            known = json.loads(json.dumps(self.m.alerts.get("telegram_people") or {}))
+            old = known[uid].get("name")
+            known[uid].update(name=new, named=True)
+            self.m.alerts["telegram_people"] = known
+            self.m.add_event("INFO", None, "Telegram: %s is now called %s" % (old, new))
+        self.m.save()
+        say("✅ <b>%s</b> is now called <b>%s</b>." % (_h(old), _h(new)))
 
     def _role_command(self, cfg, arg, sender, reply, say):
         """/role tech | readonly: on a reply to someone, or with their name. The Owner only."""
@@ -13934,11 +13954,15 @@ class Notifier(object):
                 cmd, "You're posting anonymously, so Steph can't tell who you are" if not sender_id else "Your role is Read only", _h(owner)))
             return
         if cmd == "/whoami":
-            say("%s\nYour number: <code>%s</code>\nRole: <b>%s</b>" % (_h(self.tg_name(sender)) if sender_id else "Anonymous", sender_id or "-", TG_ROLE_LABELS[role]))
+            name = ((self.cfg().get("telegram_people") or {}).get(str(sender_id)) or {}).get("name") or (self.tg_name(sender) if sender_id else "Anonymous")
+            tag = " (@%s)" % sender["username"] if sender_id and sender.get("username") else ""
+            say("<b>%s</b>%s\nRole: <b>%s</b>" % (_h(name), _h(tag), TG_ROLE_LABELS[role]))
         elif cmd == "/roles":
             say(self._roles_text(cfg))
         elif cmd == "/role":
             self._role_command(cfg, arg, sender if sender_id else None, reply, say)
+        elif cmd == "/name":
+            self._name_command(cfg, arg, sender if sender_id else None, reply, say)
         elif cmd in ("/status", "/start"):
             say(self.status_text())
         elif cmd == "/check":
