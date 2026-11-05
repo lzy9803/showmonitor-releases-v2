@@ -1,6 +1,6 @@
 # Show Monitor releases
 
-Latest: **v2.1.13** (2026-11-05)
+Latest: **v2.1.14** (2026-11-05)
 
-- New install: download **ShowMonitor-v2.1.13.zip**, extract it, double-click *Start Show Monitor.bat* (Windows) or run `install_pi.sh` (Raspberry Pi).
+- New install: download **ShowMonitor-v2.1.14.zip**, extract it, double-click *Start Show Monitor.bat* (Windows) or run `install_pi.sh` (Raspberry Pi).
 - Installed copies update themselves from here when they open.
