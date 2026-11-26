@@ -1,7 +1,7 @@
 {
-  "version": "2.1.30",
-  "sha256": "9f0c9a3afe579c1fcebf9693cfce101ed964cc9a38d6cdc5cf30fb590a6e3307",
-  "size": 1204168,
+  "version": "3.0.0",
+  "sha256": "d5036c9261511756f5272aff507a1da4eff7f63c756e4b66eb141802383e4af9",
+  "size": 1208948,
   "date": "2026-11-26",
-  "zip": "ShowMonitor-v2.1.30.zip"
+  "zip": "ShowMonitor-v3.0.0.zip"
 }
