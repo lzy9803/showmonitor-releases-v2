@@ -50,7 +50,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qsl
 
 APP_NAME = "Show Monitor"
-APP_VERSION = "3.0.8"
+APP_VERSION = "3.0.9"
 
 IS_WINDOWS = platform.system() == "Windows"
 IS_MAC = platform.system() == "Darwin"
@@ -7818,6 +7818,12 @@ def snmp_parse(data):
     return int.from_bytes(rid, "big", signed=True), int.from_bytes(err, "big"), out
 
 
+SW_TIMEOUT_S = float(os.environ.get("SHOWMON_SW_TIMEOUT") or 3.0)   # per SNMP question (Omada switches can be slow)
+SW_RETRIES = 2                       # 3 tries per question
+SW_FAILS_SHOWN = 3                   # failed reads in a row before the card says "no SNMP answer" (~45 s)
+SW_STALE_S = 90                      # a last good read older than this is not "live" any more
+
+
 class SnmpClient(object):
     """SNMP v2c, read-only: get + bulk walk."""
 
@@ -7924,7 +7930,7 @@ def switch_poll(client, want_fdb=True):
 def snmp_test(dev):
     """'Test SNMP' in the device form."""
     try:
-        c = SnmpClient(dev["host"], dev.get("snmp_community") or "public", dev.get("snmp_port"), timeout=2.5)
+        c = SnmpClient(dev["host"], dev.get("snmp_community") or "public", dev.get("snmp_port"), timeout=SW_TIMEOUT_S, retries=SW_RETRIES)
         r = switch_poll(c, want_fdb=True)
     except (SnmpError, OSError, ValueError, IndexError) as exc:
         return {"ok": False, "message": str(exc) if isinstance(exc, SnmpError) else "the answer didn't make sense (%s)" % exc}
@@ -7954,6 +7960,7 @@ class SwitchHub(object):
         self.port_of = {}                # device id -> (switch id, ifIndex)
         self.err_hist = {}               # (switch id, ifIndex) -> deque of (t, total errors)
         self.err_logged, self.oper_seen, self.arp, self.arp_at = {}, {}, {}, 0.0
+        self.fails = {}                  # switch id -> reads that failed in a row
         self.pool = ThreadPoolExecutor(max_workers=4)
         threading.Thread(target=self._loop, name="switches", daemon=True).start()
 
@@ -7984,7 +7991,7 @@ class SwitchHub(object):
         sid = d["id"]
         try:
             want_fdb = time.time() - self.fdb_at.get(sid, 0) > self.FDB_EVERY
-            c = SnmpClient(d["host"], d.get("snmp_community") or "public", d.get("snmp_port"))
+            c = SnmpClient(d["host"], d.get("snmp_community") or "public", d.get("snmp_port"), timeout=SW_TIMEOUT_S, retries=SW_RETRIES)
             r = switch_poll(c, want_fdb)
             old = self.data.get(sid)
             if not want_fdb and old:
@@ -8001,12 +8008,17 @@ class SwitchHub(object):
                             if p[ok] is not None and o.get(ok) is not None and p[ok] >= o[ok]:
                                 p[k] = (p[ok] - o[ok]) * 8 / dt
             r["error"] = ""
+            self.fails[sid] = 0
             self.data[sid] = r
             self._events(d, r)
         except Exception as exc:
+            # Omada switches answer SNMP slowly and drop the odd question (Balai Seni Ipoh, 2 Dec 2026: every switch flipped
+            # between OK and "no SNMP answer"): one failed read keeps the last good one; only SW_FAILS_SHOWN in a row say so
             msg = str(exc) if isinstance(exc, SnmpError) else "couldn't read the switch (%s)" % exc
+            self.fails[sid] = self.fails.get(sid, 0) + 1
             old = self.data.get(sid) or {"ports": {}, "fdb": {}, "sys": {}, "at": 0}
-            old["error"] = msg
+            if self.fails[sid] >= SW_FAILS_SHOWN or not old.get("at"):
+                old["error"] = msg
             self.data[sid] = old
         finally:
             self.next[sid] = time.time() + self.POLL
@@ -8080,7 +8092,7 @@ class SwitchHub(object):
         if not r:
             return {"live": False, "error": "", "ports": []}
         ports = [p for p in sorted(r["ports"].values(), key=lambda p: p["index"]) if not SW_VIRTUAL_RE.search(p["name"] or "")]
-        return {"live": bool(r.get("at")) and time.time() - r["at"] < 60 and not r.get("error"), "error": r.get("error", ""),
+        return {"live": bool(r.get("at")) and time.time() - r["at"] < SW_STALE_S and not r.get("error"), "error": r.get("error", ""),
                 "name": r["sys"].get("name", ""), "descr": r["sys"].get("descr", "")[:160],
                 "total": len(ports), "up": sum(1 for p in ports if p["oper"] == "up"),
                 "poe_on": sum(1 for p in ports if p["poe"] == "on"), "poe_fault": sum(1 for p in ports if p["poe"] == "fault"),
