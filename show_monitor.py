@@ -50,7 +50,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qsl
 
 APP_NAME = "Show Monitor"
-APP_VERSION = "3.0.7"
+APP_VERSION = "3.0.8"
 
 IS_WINDOWS = platform.system() == "Windows"
 IS_MAC = platform.system() == "Darwin"
@@ -19911,7 +19911,23 @@ def version_tuple(v):
 
 
 def github_file(repo, path, token="", limit=20 * 1024 * 1024, timeout=10):
-    """One file from the repo's default branch (public repos, or private ones with a read-only key)."""
+    """One file from the repo's default branch (public repos, or private ones with a read-only key). A key GitHub refuses
+    (expired, deleted, no rights) is tried once more without it: the release repo is public since 3.0.8 (Boss, 2 Dec 2026),
+    so a copy with an old key still updates."""
+    try:
+        return _github_get(repo, path, token, limit, timeout)
+    except _KeyRefused as exc:
+        try:
+            return _github_get(repo, path, "", limit, timeout)
+        except (ValueError, _KeyRefused):
+            raise ValueError(str(exc))
+
+
+class _KeyRefused(ValueError):
+    pass
+
+
+def _github_get(repo, path, token, limit, timeout):
     url = "%s/repos/%s/contents/%s" % (UPDATE_API.rstrip("/"), repo, path)
     headers = {"Accept": "application/vnd.github.raw", "User-Agent": "ShowMonitor/" + APP_VERSION}
     if token:
@@ -19923,7 +19939,7 @@ def github_file(repo, path, token="", limit=20 * 1024 * 1024, timeout=10):
         if exc.code == 404:
             raise ValueError("no release files at github.com/%s (is the repo name right? a private repo needs a key)" % repo)
         if exc.code == 401:
-            raise ValueError("GitHub didn't accept the key (wrong or expired)")
+            raise _KeyRefused("GitHub didn't accept the key (wrong or expired)") if token else ValueError("GitHub answered HTTP 401")
         if exc.code in (403, 429):
             # 403 is also "this key may not read this repo" (a fine-grained key without Contents: Read-only):
             # only GitHub's own words / counter tell a real limit apart (Osaka, 16 Oct 2026, said "too many checks")
@@ -19934,7 +19950,7 @@ def github_file(repo, path, token="", limit=20 * 1024 * 1024, timeout=10):
             left = (exc.headers.get("X-RateLimit-Remaining") if exc.headers else None) or ""
             if exc.code == 429 or left.strip() == "0" or "rate limit" in why.lower():
                 raise ValueError("GitHub says too many checks from this network - try again later")
-            raise ValueError("GitHub refused %s for github.com/%s%s" % (
+            raise (_KeyRefused if token else ValueError)("GitHub refused %s for github.com/%s%s" % (
                 "the key" if token else "the check", repo, (" (%s)" % why[:150]) if why else "") +
                 (" - the key needs Contents: Read-only on that repo" if token else " - a private repo needs a read-only key"))
         raise ValueError("GitHub answered HTTP %d" % exc.code)
