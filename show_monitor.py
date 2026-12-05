@@ -50,7 +50,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qsl
 
 APP_NAME = "Show Monitor"
-APP_VERSION = "3.0.12"
+APP_VERSION = "3.0.13"
 
 IS_WINDOWS = platform.system() == "Windows"
 IS_MAC = platform.system() == "Darwin"
@@ -8356,6 +8356,10 @@ class SwitchHub(object):
                         self.arp = {ip: mac.upper() for ip, mac in read_arp_table().items()}
                     except Exception:
                         pass
+                    try:
+                        self.own = own_macs()           # this computer's own adapters (cached 10 min)
+                    except Exception:
+                        pass
                 self._map()
                 self._search_tick(now)
             except Exception as exc:        # this thread must never die
@@ -8407,7 +8411,8 @@ class SwitchHub(object):
             for mac, idx in (r.get("fdb") or {}).items():
                 counts[(sid, idx)] = counts.get((sid, idx), 0) + 1
         with self.m.lock:
-            devs = [(d["id"], (d.get("mac") or self.arp.get(d["host"], "")).upper()) for d in self.m.devices]
+            devs = [(d["id"], (d.get("mac") or self.arp.get(d["host"], "") or getattr(self, "own", {}).get(d["host"], "")).upper())
+                    for d in self.m.devices]
         out = {}
         for did, mac in devs:          # keep the last known port: a link that goes down drops the MAC from the switch's table
             old = self.port_of.get(did)
@@ -8554,6 +8559,7 @@ class SwitchHub(object):
         with self.m.lock:
             macs = {(d.get("mac") or "").upper() for d in self.m.devices}
         macs |= {m.upper() for m in (self.arp or {}).values()}
+        macs |= {m.upper() for m in (getattr(self, "own", None) or {}).values()}
         for r in list(self.data.values()):
             macs |= {m.upper() for m in (r.get("arp") or {}).values()}
         return {m for m in macs if re.fullmatch(r"[0-9A-F]{2}(:[0-9A-F]{2}){5}", m)
@@ -8632,7 +8638,7 @@ class SwitchHub(object):
             me = self.m._find(sid)
             sw_host = (me or {}).get("host", "")
         by_mac = {}                                   # MAC -> IP: this computer's neighbour table (read every minute), then the
-        for ip, mac in list((self.arp or {}).items()) + list((r.get("arp") or {}).items()):   # switch's own (other IP ranges)
+        for ip, mac in list((self.arp or {}).items()) + list((getattr(self, "own", None) or {}).items()) + list((r.get("arp") or {}).items()):
             by_mac.setdefault(mac.upper(), ip)
         on_port = {}
         for mac, idx in (r.get("fdb") or {}).items():
@@ -14695,6 +14701,64 @@ def _posix_networks():
     except (ImportError, OSError, AttributeError):
         pass
     return nets
+
+
+def _mac_norm(s):
+    h = re.sub(r"[^0-9A-Fa-f]", "", s or "")
+    if len(h) != 12:
+        return ""
+    mac = ":".join(h[i:i + 2] for i in range(0, 12, 2)).upper()
+    if mac in ("00:00:00:00:00:00", "FF:FF:FF:FF:FF:FF") or int(h[:2], 16) & 1:
+        return ""
+    return mac
+
+
+_own_cache = {"at": 0.0, "macs": {}}
+
+
+def own_macs(max_age=600):
+    """IP -> MAC of THIS computer's own network adapters (5 Dec 2026, Boss: the NUC's own cards had no switch port: a computer
+    never lists itself in its own address table, so its card got no MAC unless one was typed). Cached 10 min."""
+    if time.time() - _own_cache["at"] < max_age:
+        return dict(_own_cache["macs"])
+    found = {}
+    if IS_WINDOWS:
+        ps = ("Get-CimInstance Win32_NetworkAdapterConfiguration -Filter 'IPEnabled=true' | "
+              "ForEach-Object { $m = $_.MACAddress; foreach ($i in $_.IPAddress) { $i + ' ' + $m } }")
+        for line in _run_text(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps], timeout=15).splitlines():
+            parts = line.split()
+            if len(parts) == 2 and re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", parts[0]):
+                mac = _mac_norm(parts[1])
+                if mac:
+                    found[parts[0]] = mac
+        if not found:                              # older Windows: getmac has no IPs; ipconfig /all is in the PC's language
+            name_mac, cur = {}, None
+            for line in _run_text(["ipconfig", "/all"]).splitlines():
+                if line and not line[0].isspace():
+                    cur = None
+                    continue
+                m = re.search(r"([0-9A-Fa-f]{2}-){5}[0-9A-Fa-f]{2}", line)
+                if m and cur is None:
+                    cur = _mac_norm(m.group(0))
+                    continue
+                ip = _IP_RE.search(line)
+                if cur and ip and ("IPv4" in line or "IP Address" in line):
+                    found[ip.group(1)] = cur
+    else:
+        for ifname, ip, _p in _posix_networks():
+            dev = (ifname or "").split(":")[0].split("@")[0]
+            mac = ""
+            try:
+                with open("/sys/class/net/%s/address" % dev) as fh:
+                    mac = _mac_norm(fh.read())
+            except OSError:
+                m = re.search(r"(?:ether|HWaddr)\s+(([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2})", _run_text(["ifconfig", dev], timeout=5))
+                mac = _mac_norm(m.group(1)) if m else ""
+            if mac:
+                found[ip] = mac
+    found = {ip: mac for ip, mac in found.items() if not ip.startswith("127.")}
+    _own_cache.update(at=time.time(), macs=found)
+    return dict(found)
 
 
 def cached_networks():
