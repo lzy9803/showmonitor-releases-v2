@@ -50,7 +50,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qsl
 
 APP_NAME = "Show Monitor"
-APP_VERSION = "3.0.15"
+APP_VERSION = "3.0.16"
 
 IS_WINDOWS = platform.system() == "Windows"
 IS_MAC = platform.system() == "Darwin"
@@ -7914,27 +7914,33 @@ class SnmpClient(object):
 
     def walk(self, base, limit=4000, times=None):
         """Every value under base. times: {key: when its answer came} (for the port byte counters)."""
-        # The end is only where the answers leave base (or "end of MIB"). Before 3.0.15 a GETBULK answer with fewer values than
-        # asked for also ended the walk, but a switch sends fewer when they don't fit in one packet: Balai Seni's Switch 03
-        # (7 Dec 2026) answered its MAC table 12 entries at a time, so Show Monitor saw 12 MACs and most ports empty.
-        out, cur, last = {}, base, None
+        # The end is only where the answers leave base (or "end of MIB"), or when a whole answer brings nothing new (an agent
+        # going round in circles). Not a short answer: a switch sends fewer values when they don't fit in one packet (3.0.15).
+        # Not a repeated or out-of-order value either: 3.0.15 stopped there, and Balai Seni's Omada switches (7 Dec 2026) then
+        # gave 10 MACs instead of 56 (3.0.14) - a value seen before is just skipped.
+        out, cur, far = {}, base, ()
         while len(out) < limit:
             vbs, _rep = self._bulk(cur)
             got = time.time()
             if not vbs:
                 break
+            new, past = 0, False
             for oid, tag, val in vbs:
                 if tag == 0x82 or not oid.startswith(base + "."):
-                    return out
-                arcs = tuple(int(x) for x in oid.split(".") if x.isdigit())
-                if last is not None and arcs <= last:
-                    return out                     # not moving forward (some agents go round in circles)
-                last = arcs
+                    past = True                    # the end - but finish this answer (its values may come mixed)
+                    continue
                 key = oid[len(base) + 1:]
+                arcs = tuple(int(x) for x in oid.split(".") if x.isdigit())
+                if arcs > far:                     # go on from the furthest value seen (an answer may come mixed)
+                    far, cur = arcs, oid
+                if key in out:
+                    continue
+                new += 1
                 out[key] = val
                 if times is not None:
                     times[key] = got
-                cur = oid
+            if past or not new:
+                break
         return out
 
 
@@ -8314,7 +8320,7 @@ def snmp_walk_each(client, root, on_value, skip=(), deadline=None, cap=None, gap
     and when the switch stops moving forward (some agents go round in circles)."""
     cap = cap or SEARCH_MAX_VALUES
     rt = tuple(int(x) for x in root.split("."))
-    cur, n, last, tries = root, 0, None, 0
+    cur, n, tries, seen, far = root, 0, 0, set(), ()
     while n < cap and (deadline is None or time.time() < deadline):
         try:
             vbs, _rep = client._bulk(cur)          # fewer values at a time if a big question goes unanswered
@@ -8327,23 +8333,29 @@ def snmp_walk_each(client, root, on_value, skip=(), deadline=None, cap=None, gap
             continue
         if not vbs:
             break
-        moved = False
+        moved, past = False, False
         for oid, tag, val in vbs:
             if tag == 0x82:
-                return n
+                past = True
+                continue
             arcs = tuple(int(x) for x in oid.split("."))
-            if arcs[:len(rt)] != rt or (last is not None and arcs <= last):
-                return n
-            last, moved = arcs, True
+            if arcs[:len(rt)] != rt:
+                past = True                        # past the end: finish this answer first (values may come mixed)
+                continue
+            if oid in seen:                        # repeated / out of order (Omada): skip it, don't stop (3.0.16)
+                continue
+            seen.add(oid)
+            moved = True
             sk = next((s for s in skip if oid == s or oid.startswith(s + ".")), None)
             if sk:
-                cur = sk + ".4294967295"           # jump past that whole part
+                cur, far = sk + ".4294967295", tuple(int(x) for x in (sk + ".4294967295").split("."))   # jump past that part
                 break
-            cur = oid
+            if arcs > far:
+                far, cur = arcs, oid
             if tag not in (0x80, 0x81):
                 on_value(arcs, val)
                 n += 1
-        if not moved:
+        if past or not moved:
             break
         if gap:
             time.sleep(gap)
