@@ -50,7 +50,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qsl
 
 APP_NAME = "Show Monitor"
-APP_VERSION = "3.0.20"
+APP_VERSION = "3.0.21"
 
 IS_WINDOWS = platform.system() == "Windows"
 IS_MAC = platform.system() == "Darwin"
@@ -16536,6 +16536,9 @@ WEB_SIGNS = [
     ("Blackmagic", "video", r"(?i)blackmagic"),
     ("Q-SYS", "audio", r"Q-SYS"),
     ("Yamaha", "audio", r"YAMAHA"),
+    ("Managed switch", "switch", r"(?i)\bweb ?switch\b"),     # TP-Link / Omada switches' web server says "Web Switch" (office, 9 Dec 2026)
+    ("TP-Link Omada", "network", r"(?i)<title>\s*omada\b|\bomada (controller|network|sdn)\b"),
+    ("TP-Link", "network", r"(?i)\btp-?link\b"),
     ("NETGEAR", "network", r"NETGEAR"),
     ("Cisco", "network", r"\bCisco\b"),
     ("UniFi", "network", r"UniFi|Ubiquiti"),
@@ -21774,6 +21777,8 @@ def classify_device(item, ports, nb, ssdp, webs, banners, bmc_ping):
         kind, conf = "Audio device", "medium"
     elif "av" in tags:
         kind, conf = "AV device", "low"
+    elif "switch" in tags:
+        kind, conf = "Network switch", "high"
     elif "network" in tags:
         kind, conf = "Network device", "medium"
     elif "printer" in tags:
@@ -21802,8 +21807,10 @@ def classify_device(item, ports, nb, ssdp, webs, banners, bmc_ping):
 
 
 CONF_RANK = {"": 0, "low": 1, "medium": 2, "high": 3}
-GENERIC_TITLES = re.compile(r"(?i)^(login|log ?in|sign ?in|index|home|welcome|web ?server|default|document|untitled|redirect(ing)?|"
-                            r"loading|error|40\d|50\d|it works!?|apache.*|nginx.*|iis.*|web (ui|interface|management)|management|status)$")
+GENERIC_TITLES = re.compile(r"(?i)^\s*((login|log ?in|sign ?in|index|home|welcome|web ?server|default|document|untitled|redirect(ing)?|"
+                            r"loading|please wait|error( ?\d{3})?|40\d|50\d|it works!?|apache.*|nginx.*|iis.*|web (ui|interface|management)|management|status)"
+                            r"[\s.…!]*|(http )?(status )?[45]\d\d\b.*|.*\b(internal server error|not found|forbidden|unauthori[sz]ed|bad request|"
+                            r"service unavailable|bad gateway)\b.*)$")
 
 
 def probe_identity(r):
@@ -22025,7 +22032,8 @@ def identify_devices(items, nets, pool, cancelled=lambda: False, cache=None, sta
                 it["dev_name"] = ov["name"]
             if ov.get("model") and not it.get("model"):
                 it["model"] = ov["model"]
-        titles = [w["title"] for w in webs.get(ip, []) if w.get("title") and not GENERIC_TITLES.match(w["title"].strip())]
+        titles = [w["title"] for w in sorted(webs.get(ip, []), key=lambda w: (80, 443, 8080, 8000, 8088).index(w["port"]) if w["port"] in (80, 443, 8080, 8000, 8088) else 99)
+                  if w.get("title") and not GENERIC_TITLES.match(w["title"].strip())]
         if titles:
             it["web_name"] = titles[0][:60]
         if not it.get("kind") and it.get("ttl") and it["ttl"] > 128 and not open_ports.get(ip):
