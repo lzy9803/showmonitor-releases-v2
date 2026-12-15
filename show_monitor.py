@@ -22,6 +22,7 @@ import hmac
 import http.client
 import io
 import ipaddress
+import gzip
 import json
 import math
 import os
@@ -50,7 +51,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qsl
 
 APP_NAME = "Show Monitor"
-APP_VERSION = "3.0.35"
+APP_VERSION = "3.0.36"
 
 IS_WINDOWS = platform.system() == "Windows"
 IS_MAC = platform.system() == "Darwin"
@@ -26851,6 +26852,7 @@ DOMAIN_PASS_HEADERS = ("X-Seq", "X-Fresh", "Content-Disposition")    # our answe
 # venue with Control / Full, only while someone watches (one upload per viewer; the server allows a few per show).
 DOMAIN_LIVE_PATH = re.compile(r"/api/cam/[\w-]{1,40}/live\.mp4\?q=sd")
 DOMAIN_MAX_BODY = 12 * 1024 * 1024
+DOMAIN_GZIP_TYPES = re.compile(r"(text/|application/(json|javascript|xml|manifest\+json)|image/svg)", re.I)
 DOMAIN_HELLO_NEW_S = float(os.environ.get("SHOWMON_DOMAIN_HELLO_NEW_S") or 15)   # not signed in yet: say hello this often
 DOMAIN_HELLO_S = float(os.environ.get("SHOWMON_DOMAIN_HELLO_S") or 60)           # signed in: this often (and at once on a show change)
 
@@ -27137,6 +27139,11 @@ class DomainLink(object):
                          "X-Type": re.sub(r"[\r\n]", "", ctype)[:100]}
                 if more and more[0]:
                     extra["X-Hdrs"] = json.dumps(more[0])[:600]
+                # 3.0.36: gzip the answer when the server says it takes it (server 2.4.7+, "gz" in the job). The page is ~1 MB and
+                # /api/state 60 KB+ a second, over the venue's own internet line (Boss, 16 Dec 2026: the Domain was slow)
+                if job.get("gz") == 1 and len(out) >= 1024 and DOMAIN_GZIP_TYPES.match(ctype or ""):
+                    out = gzip.compress(out, 5)
+                    extra["X-Gz"] = "1"
                 self._call(url, fp, c, "/link/answer", out, extra)
             except DomainPinError:
                 self.go.clear()
