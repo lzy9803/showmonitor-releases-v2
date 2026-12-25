@@ -51,7 +51,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qsl
 
 APP_NAME = "Show Monitor"
-APP_VERSION = "3.0.46"
+APP_VERSION = "3.0.47"
 
 IS_WINDOWS = platform.system() == "Windows"
 IS_MAC = platform.system() == "Darwin"
@@ -12740,6 +12740,7 @@ class DeviceRuntime(object):
         self.must_on = False           # projector in standby inside its opening hours: a problem (kept in sig_state "bad")
         self.onit = None               # I'm on it (3.0.39): {"name", "at"}; cleared when the device is fine again
         self.power_grace_until = None  # after switching on: don't alarm while it boots / warms up
+        self.power_on_at = None        # switched on here while it wasn't answering: when (until it answers)
         self.power_off_at = None       # when Show Monitor last switched it off
         self.pj_off_seen = True        # projector said Standby / Cooling since it last said On (True: no reading yet)
         self.on_at = None              # projector: when it last went Standby -> Warming up / On (slots + the client's messages)
@@ -13323,6 +13324,7 @@ class Monitor(object):
         """An on / off that worked (monitor lock held)."""
         real["power_expect"] = "on" if on else "off"
         rt.power_grace_until = (now_ts() + POWER_GRACE.get(real.get("power_method") or "none", 60)) if on else None
+        rt.power_on_at = now_ts() if on and rt.status != "up" else None
         rt.power_off_at = None if on else now_ts()
         rt.acked = False
         self.save()
@@ -13939,8 +13941,11 @@ class Monitor(object):
             rt.fails = 0
             rejoined = False
             if self.power_rule(dev).get("self_power") and not dev.get("spare") and not rt.down_logged and                     (rt.status == "down" or (rt.status == "unknown" and rt.checks > 1)):
-                rejoined = True        # it switched itself on: one friendly line instead of "online"
-                self.add_event("INFO", dev, "switched on by itself - answering, no problems")
+                rejoined = True        # it switched itself on (or someone here did): one friendly line instead of "online"
+                here = rt.power_on_at and rt.power_grace_until and t < rt.power_grace_until
+                self.add_event("INFO", dev, "switched on - answering after %s, no problems" % fmt_duration(t - rt.power_on_at) if here
+                               else "switched on by itself - answering, no problems")
+            rt.power_on_at = None
             if dev.get("spare") and rt.status != "up":
                 # a spare that answers (plugged back in): it's part of its group again, alarms as usual from now on
                 dev["spare"] = False
@@ -13968,7 +13973,9 @@ class Monitor(object):
             quiet = dev.get("power_expect") == "off" or bool(dev.get("spare")) or self_off or bool(rt.power_grace_until and t < rt.power_grace_until)
             if rt.status != "down" and rt.fails >= threshold:
                 if self_off and rt.status == "up" and not dev.get("spare"):
-                    self.add_event("INFO", dev, "switched off by itself (as planned)")
+                    here = rt.power_off_at and t - rt.power_off_at < POWER_OFF_GRACE      # someone pressed Off here just before
+                    self.add_event("INFO", dev, "switched off - stopped answering after %s" % fmt_duration(t - rt.power_off_at) if here
+                                   else "switched off by itself (as planned)")
                 rt.status = "down"
                 rt.pj_busy_at = rt.pj_clear_at = None      # back online later: judged from the start
                 rt.pj_stuck = ""
@@ -14608,11 +14615,14 @@ class Monitor(object):
                 in_grace = bool(rt.power_grace_until and t < rt.power_grace_until)
                 pj_power = info.get("power") if d["check"] == "pjlink" else None
                 rule = self.power_rule(d)
+                may_off = expect_off or self_power_may_be_off(rule)
                 slow = bool(rt.slow_at and rt.last_check and rt.last_check - rt.slow_at >= SLOW_AFTER_S)
                 if not d.get("enabled", True):
                     state = "paused"
-                elif rt.status == "down" or (rt.status == "unknown" and (expect_off or in_grace or self_power_may_be_off(rule))):
-                    if expect_off or self_power_may_be_off(rule):     # outside its "Should be on" window off is fine (an outage inside it stays in the log)
+                elif rt.status == "down" or (rt.status == "unknown" and (may_off or in_grace)):
+                    # outside its "Should be on" window off is fine (an outage inside it stays in the log), but just switched on
+                    # here it's starting, whatever its hours say (Osaka, 25 Dec 2026: 30 s of "off" after On)
+                    if expect_off or (may_off and not (in_grace and rt.power_on_at)):
                         state = "off"
                     elif in_grace:
                         state = "starting"
@@ -14669,7 +14679,7 @@ class Monitor(object):
                 entry = self.hours_entry(d)
                 if entry:
                     item["follows"] = {"name": entry["name"], "hours": entry["hours"]}
-                if "starting" in (state, real):     # nothing answers yet: the card says until when it waits before OFFLINE
+                if "starting" in (state, real) and not may_off:     # nothing answers yet: the card says until when it waits before OFFLINE
                     item["grace_until"] = rt.power_grace_until
                 item.update({
                     "state": state,
