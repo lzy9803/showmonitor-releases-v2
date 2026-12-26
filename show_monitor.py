@@ -51,7 +51,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qsl
 
 APP_NAME = "Show Monitor"
-APP_VERSION = "3.0.47"
+APP_VERSION = "3.0.48"
 
 IS_WINDOWS = platform.system() == "Windows"
 IS_MAC = platform.system() == "Darwin"
@@ -28800,7 +28800,8 @@ class DomainLink(object):
         except ValueError:
             data = {}
         data = data if isinstance(data, dict) else {}
-        m = re.fullmatch(r"/api/devices/([\w-]{1,40})(?:/(\w+))?", p)
+        many = re.fullmatch(r"/api/devices/bulk(?:-(power|update|delete))?", p)      # several at once: not a device called "bulk-power"
+        m = None if many else re.fullmatch(r"/api/devices/([\w-]{1,40})(?:/(\w+))?", p)
         dev = None
         if m:
             with self.m.lock:
@@ -28811,11 +28812,22 @@ class DomainLink(object):
         words = {"power": "switched %s" % ("on" if data.get("on") else "off"), "input": "changed the input", "avmute": "picture mute %s" % ("on" if data.get("on") else "off"),
                  "button": "pressed a button", "ptz": "moved the camera", "matrix": "changed the routing", "mixer": "changed the mixer",
                  "companion": "used the Companion panel", "aes67": "changed the audio DSP" if (dev or {}).get("aes67") == "dap" else "changed the AES67 Link device"}.get(act)
-        if m and not act:
+        if many:
+            what, on = many.group(1), "on" if data.get("on") else "off"
+            ids = data.get("ids") if what else data.get("devices")
+            ids = ids if isinstance(ids, list) else []
+            if what in ("power", "update"):
+                with self.m.lock:
+                    names = [str(d.get("name") or "") for d in (self.m._find(str(i)) for i in ids[:200]) if d]
+                words = "switched " + on if what == "power" else "edited"
+                dname = ", ".join(names[:4]) + (", +%d more" % (len(names) - 4) if len(names) > 4 else "")
+            else:                  # deleted ones are gone already, new ones have no id here: how many
+                words = "%s %d device%s" % ("deleted" if what else "added", len(ids), "" if len(ids) == 1 else "s")
+        elif m and not act:
             words = {"put": "edited the device", "delete": "deleted the device"}.get(op, "changed the device")
         elif not m:
             words = {"/api/ack": "acknowledged", "/api/alerts/mute": "muted / unmuted alerts", "/api/maintenance": "started maintenance",
-                     "/api/maintenance/end": "ended maintenance", "/api/monitor-only": "set devices monitor only" if data.get("on") else "took devices out of monitor only", "/api/devices/bulk-power": "switched several devices %s" % ("on" if data.get("on") else "off"),
+                     "/api/maintenance/end": "ended maintenance", "/api/monitor-only": "set devices monitor only" if data.get("on") else "took devices out of monitor only",
                      "/api/admin/restart": "restarted Show Monitor" + (" to update" if data.get("update") else "")}.get(p) or "changed: %s" % p[5:60]
         if act in ("ptz", "mixer", "aes67", "companion"):
             k, now = (name, p), time.time()
