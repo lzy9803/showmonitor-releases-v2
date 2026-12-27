@@ -51,7 +51,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qsl
 
 APP_NAME = "Show Monitor"
-APP_VERSION = "3.0.48"
+APP_VERSION = "3.0.49"
 
 IS_WINDOWS = platform.system() == "Windows"
 IS_MAC = platform.system() == "Darwin"
@@ -28333,6 +28333,7 @@ VENUE_ONLY = [re.compile(p) for p in (
 RELAY_SECRET = os.urandom(16).hex()     # our link proves itself to our own page with this (a LAN visitor can't fake a level)
 DOMAIN_WORKERS = 12                     # requests the server can hand us at the same time (only once signed in): camera
                                         # pictures wait up to 5 s each, PTZ moves must not queue behind them
+DOMAIN_POLL_S = 15                      # a waiting connection that says nothing for this long is dead (27 Dec 2026, Dataran)
 DOMAIN_PASS_HEADERS = ("X-Seq", "X-Fresh", "Content-Disposition")    # our answer's headers the server may pass on
 # Live SD video through the server (Boss 1 Dec 2026: "if like this SD can ad. build it"): only when this venue's laptop ticks
 # it (Settings -> Pixel World server), only the camera's SUB stream (never HD: the venue's upload), only for PIC / Tech at a
@@ -28602,7 +28603,9 @@ class DomainLink(object):
                 time.sleep(2)
                 continue
             try:
-                st, data = self._call(url, fp, c, "/link/poll")
+                # the server answers a poll within 8 s: longer = the connection died without a word (a weak line)
+                st, data = self._call(url, fp, c, "/link/poll", timeout=DOMAIN_POLL_S)
+                got = time.time()
                 if st == 403:                   # not signed in any more (removed on the server): the hello finds out what's next
                     self.go.clear()
                     self.wake.set()
@@ -28631,7 +28634,18 @@ class DomainLink(object):
                 if job.get("gz") == 1 and len(out) >= 1024 and DOMAIN_GZIP_TYPES.match(ctype or ""):
                     out = gzip.compress(out, 5)
                     extra["X-Gz"] = "1"
-                self._call(url, fp, c, "/link/answer", out, extra)
+                # a small answer gets 10 s (it may vanish without an error), a big one more for a slow line
+                patience = min(40, 10 + len(out) / 20000.0)
+                for wait in (0.5, 1.5, None):     # the answer broke off on the way (a weak line): send it again, someone waits for it
+                    try:
+                        self._call(url, fp, c, "/link/answer", out, extra, timeout=patience)
+                        break
+                    except DomainPinError:
+                        raise
+                    except Exception:             # noqa: BLE001 - after the last try, or when nobody waits any more: as before
+                        if wait is None or time.time() - got > 25:
+                            raise
+                        time.sleep(wait)
             except DomainPinError:
                 self.go.clear()
                 self.wake.set()
