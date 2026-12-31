@@ -51,7 +51,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qsl
 
 APP_NAME = "Show Monitor"
-APP_VERSION = "3.0.53"
+APP_VERSION = "3.0.54"
 
 IS_WINDOWS = platform.system() == "Windows"
 IS_MAC = platform.system() == "Darwin"
@@ -15635,7 +15635,7 @@ class Monitor(object):
                 entry = self.hours_entry(d)
                 if entry:
                     item["follows"] = {"name": entry["name"], "hours": entry["hours"]}
-                if d.get("critical"):         # the Pixel World server's Telegram group (3.0.53): may it be told now?
+                if state in ("down", "nosignal", "warn"):     # the Pixel World server's Telegram group (3.0.54: any device): may it be told now?
                     item["alert_open"] = self.alert_time(d, t, ALERT_LEAD_S)
                 if "starting" in (state, real) and not may_off:     # nothing answers yet: the card says until when it waits before OFFLINE
                     item["grace_until"] = rt.power_grace_until
@@ -15683,7 +15683,7 @@ class Monitor(object):
                 "groups": [self.group_view(g) for g in self.groups],
                 "net_lost": {"since": self.net_lost["since"]} if self.net_lost and self.net_lost.get("announced") else None,
                 "rounds": self.round_count,
-                "chase": {"v": 1, "spans": self.alert_spans(t)},
+                "chase": {"v": 2, "spans": self.alert_spans(t)},
             }
 
 
