@@ -51,7 +51,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qsl
 
 APP_NAME = "Show Monitor"
-APP_VERSION = "3.0.52"
+APP_VERSION = "3.0.53"
 
 IS_WINDOWS = platform.system() == "Windows"
 IS_MAC = platform.system() == "Darwin"
@@ -13517,6 +13517,7 @@ class Monitor(object):
         self.slots = []                      # show slots: projectors on / audio on / show start / show end / system off (checks + client messages)
         self.client = {"title": "", "emails": "", "telegram": ""}   # who gets the client's simple messages (times only): email and / or Telegram
         self.open_hours = []                 # Opening hours: the devices that switch off by themselves outside them
+        self._spans = (None, None)           # alert_spans' last answer (worked out every 5 minutes)
         self.group_runs = {}                 # group name -> the master button press that is running / just ran
         self.group_run_n = 0
         self.monitor_only = clean_monitor_only({})     # the client's devices: watched and logged, never an alarm or alert
@@ -14125,6 +14126,32 @@ class Monitor(object):
         else:
             rules = [(x["hours"], x["closed"]) for x in self.open_hours]
         return any(audio_hours_now(h, datetime.fromtimestamp(t), c) for h, c in rules for t in ((now, now + lead) if lead else (now,)))
+
+    def alert_spans(self, now):
+        """When this venue is open for alerts in the next 3 days: [[from, to], ...] (hour before opening - closing), None = always
+        (no Opening hours). The Pixel World server keeps them for when it loses contact: a venue that is closed isn't chased."""
+        if not self.open_hours:
+            return None
+        key, at = json.dumps(self.open_hours, sort_keys=True), int(now) // 300 * 300
+        if self._spans[0] != (key, at):
+            marks = {0}                      # minutes of the day where anything can change (and an hour before each)
+            for e in self.open_hours:
+                try:
+                    marks.update(m for _days, a, b in parse_audio_hours(e["hours"]) for m in (a, b))
+                except ValidationError:
+                    pass
+            marks = {(m - lead) % 1440 for m in marks for lead in (0, ALERT_LEAD_S // 60)}
+            day0, out = datetime.fromtimestamp(at).replace(hour=0, minute=0, second=0, microsecond=0), []
+            times = sorted({at, at + 3 * 86400} | {x for x in ((day0 + timedelta(days=d, minutes=m)).timestamp() for d in range(4) for m in marks)
+                                                   if at < x < at + 3 * 86400})
+            for a, b in zip(times, times[1:]):
+                if self.alert_time(None, a, ALERT_LEAD_S):
+                    if out and out[-1][1] == a:
+                        out[-1][1] = b
+                    else:
+                        out.append([a, b])
+            self._spans = ((key, at), out)
+        return self._spans[1]
 
     def move_device(self, dev_id, group=None, before_id=None):
         """Drag and drop: move a device to a group and position."""
@@ -15608,6 +15635,8 @@ class Monitor(object):
                 entry = self.hours_entry(d)
                 if entry:
                     item["follows"] = {"name": entry["name"], "hours": entry["hours"]}
+                if d.get("critical"):         # the Pixel World server's Telegram group (3.0.53): may it be told now?
+                    item["alert_open"] = self.alert_time(d, t, ALERT_LEAD_S)
                 if "starting" in (state, real) and not may_off:     # nothing answers yet: the card says until when it waits before OFFLINE
                     item["grace_until"] = rt.power_grace_until
                 item.update({
@@ -15654,6 +15683,7 @@ class Monitor(object):
                 "groups": [self.group_view(g) for g in self.groups],
                 "net_lost": {"since": self.net_lost["since"]} if self.net_lost and self.net_lost.get("announced") else None,
                 "rounds": self.round_count,
+                "chase": {"v": 1, "spans": self.alert_spans(t)},
             }
 
 
@@ -29783,6 +29813,8 @@ class DomainLink(object):
         may = level in ("control", "full") and wid and wrole in ("pic", "tech", "boss")
         if op == "update":
             return self.update_now(wname, wid, wrole)
+        if op == "onit":
+            return self.onit_from_group(job, wname, wid)
         if op not in ("get", "post", "put", "delete"):
             return no(400, "bad request")
         if op == "get" and domain_path_ok(path) and not may:
@@ -29824,6 +29856,24 @@ class DomainLink(object):
         if op != "get" and 200 <= out[0] < 300:
             self.log_action(wname or "?", op, lpath, body, via)
         return out
+
+    def onit_from_group(self, job, wname, wid):
+        """Someone of the staff pressed "I'm on it" / handed it back in the Pixel World Telegram group (3.0.53): only their name on a
+        problem device, as on the page. It switches nothing, so it works where the venue is look only too."""
+        def say(code, **kw):
+            return code, "application/json", json.dumps(kw).encode()
+        dev_id, on = str(job.get("id") or "")[:60], bool(job.get("on"))
+        if not wid or not wname:
+            return say(400, error="bad request")
+        with self.m.lock:
+            rt = self.m.runtime.get(dev_id) if self.m._find(dev_id) else None
+            broken = bool(rt) and (rt.status == "down" or rt.sig_state == "bad")
+        if not rt:
+            return say(404, error="That device isn't in the list any more.")
+        if on and not broken:
+            return say(409, error="That device is back already.")
+        self.m.set_onit(dev_id, on, wname)
+        return say(200, ok=True)
 
     def update_now(self, wname, wid, wrole):
         """A Host on the Pixel World server pressed Update: allowed when this laptop left "the server may update this computer"
